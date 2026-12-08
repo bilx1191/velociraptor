@@ -38,7 +38,7 @@ func (self *IntFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("int", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "int", args)()
 
 	arg := &IntArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -80,9 +80,10 @@ func (self *IntFunction) Call(ctx context.Context,
 
 func (self IntFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "int",
-		Doc:     "Truncate to an integer.",
-		ArgType: type_map.AddType(scope, &IntArgs{}),
+		Name:     "int",
+		Doc:      "Truncate to an integer.",
+		ArgType:  type_map.AddType(scope, &IntArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -96,7 +97,7 @@ func (self *StrFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("str", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "str", args)()
 
 	arg := &StrFunctionArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -119,9 +120,10 @@ func (self *StrFunction) Call(ctx context.Context,
 
 func (self StrFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "str",
-		Doc:     "Normalize a String.",
-		ArgType: type_map.AddType(scope, &StrFunctionArgs{}),
+		Name:     "str",
+		Doc:      "Normalize a String.",
+		ArgType:  type_map.AddType(scope, &StrFunctionArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 

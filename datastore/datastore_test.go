@@ -6,7 +6,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -46,7 +45,7 @@ type BaseTestSuite struct {
 
 func (self BaseTestSuite) TestSetGetJSON() {
 	message := &crypto_proto.VeloMessage{Source: "Server"}
-	for _, path := range []path_specs.DSPathSpec{
+	for _, path := range []api.DSPathSpec{
 		path_specs.NewUnsafeDatastorePath("a", "b/c", "d"),
 		path_specs.NewUnsafeDatastorePath("a", "b/c", "d/a"),
 		path_specs.NewUnsafeDatastorePath("a", "b/c", "d?\""),
@@ -118,6 +117,17 @@ func (self BaseTestSuite) TestSetSubjectWithCompletion() {
 	})
 
 	assert.Equal(self.T(), result[0], "Done")
+}
+
+func (self BaseTestSuite) TestSetSubjectLargeData() {
+	message := &crypto_proto.VeloMessage{
+		Source: strings.Repeat("Server", 1024*1024),
+	}
+	urn := path_specs.NewSafeDatastorePath("a", "b", "c").
+		SetType(api.PATH_TYPE_DATASTORE_PROTO)
+	err := self.datastore.SetSubject(self.config_obj, urn, message)
+	assert.Error(self.T(), err)
+	assert.True(self.T(), errors.Is(err, utils.MemoryError))
 }
 
 func (self BaseTestSuite) TestSetGetSubject() {
@@ -365,12 +375,7 @@ func (self BaseTestSuite) TestVeryLongFilename() {
 		// Make sure the resulting filename is very long
 		assert.Equal(self.T(), i.Base(), very_long_filename)
 	}
-}
-
-func benchmarkSearchClient(b *testing.B,
-	data_store datastore.DataStore,
-	config_obj *config_proto.Config) {
-
+	assert.True(self.T(), len(results) > 0)
 }
 
 func asStrings(in []api.DSPathSpec) []string {

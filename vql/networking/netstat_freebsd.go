@@ -1,3 +1,4 @@
+//go:build freebsd && cgo
 // +build freebsd,cgo
 
 package networking
@@ -8,11 +9,11 @@ import (
 	"fmt"
 	"net"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/Velocidex/ordereddict"
 	"www.velocidex.com/golang/velociraptor/acls"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	vfilter "www.velocidex.com/golang/vfilter"
 )
@@ -93,7 +94,7 @@ func to_addr(family C.uint32_t, addr *[16]byte, port C.uint16_t) Addr {
 var socketStates = map[uint16]string{
 	0:  "CLOSE", // CLOSED
 	1:  "LISTEN",
-	2:  "SENT",     // SYN_SENT
+	2:  "SYN_SENT",
 	3:  "SYN_RCVD", // SYN_RECEIVED
 	4:  "ESTAB",    // ESTABLISHED
 	5:  "CLOSE_WAIT",
@@ -124,6 +125,10 @@ func (self *ConnectionStat) TypeString() string {
 	default:
 		return fmt.Sprintf("%d", self.Type)
 	}
+}
+
+func (self *ConnectionStat) Timestamp() time.Time {
+	return self.timestamp
 }
 
 func gatherTCP() ([]*ConnectionStat, error) {
@@ -221,14 +226,29 @@ func runNetstat(ctx context.Context, scope vfilter.Scope, args *ordereddict.Dict
 	return result
 }
 
-var _Netstat = vfilter.GenericListPlugin{
-	PluginName: "netstat",
-	Doc:        "Collect network information.",
-	Function:   runNetstat,
-	ArgType:    &NetstatArgs{},
-	Metadata:   vql.VQLMetadata().Permissions(acls.MACHINE_STATE).Build(),
-}
+func (self _NetstatPlugin) Call(ctx context.Context,
+	scope vfilter.Scope,
+	args *ordereddict.Dict) <-chan vfilter.Row {
+	output_chan := make(chan vfilter.Row)
 
-func init() {
-	vql_subsystem.RegisterPlugin(&_Netstat)
+	go func() {
+		defer close(output_chan)
+		defer vql_subsystem.RegisterMonitor(ctx, "netstat", args)()
+
+		err := vql_subsystem.CheckAccess(scope, acls.MACHINE_STATE)
+		if err != nil {
+			scope.Log("ERROR:netstat: %v", err)
+			return
+		}
+
+		for _, row := range runNetstat(ctx, scope, args) {
+			select {
+			case <-ctx.Done():
+				return
+			case output_chan <- row:
+			}
+		}
+	}()
+
+	return output_chan
 }

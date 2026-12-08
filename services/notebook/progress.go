@@ -13,10 +13,10 @@ import (
 )
 
 type progressReporter struct {
-	config_obj                     *config_proto.Config
-	notebook_cell                  *api_proto.NotebookCell
-	notebook_id, table_id, version string
-	last, start                    time.Time
+	config_obj           *config_proto.Config
+	notebook_cell        *api_proto.NotebookCell
+	notebook_id, version string
+	last, start          time.Time
 
 	store NotebookStore
 	tmpl  *reporting.GuiTemplateEngine
@@ -47,7 +47,7 @@ func (self *progressReporter) Report(message string) {
 		html.EscapeString(self.notebook_cell.CellId),
 		html.EscapeString(self.version),
 		html.EscapeString(message))
-	notebook_cell.Timestamp = now.UnixNano()
+	notebook_cell.Timestamp = now.Unix()
 	notebook_cell.Duration = int64(duration.Seconds())
 	notebook_cell.Messages = self.tmpl.Messages()
 

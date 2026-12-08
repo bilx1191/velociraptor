@@ -12,12 +12,16 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"www.velocidex.com/golang/velociraptor/acls"
+	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	"www.velocidex.com/golang/velociraptor/api/tables"
+	"www.velocidex.com/golang/velociraptor/constants"
+	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
 	"www.velocidex.com/golang/velociraptor/json"
-	vjson "www.velocidex.com/golang/velociraptor/json"
+	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/services/hunt_dispatcher"
+	"www.velocidex.com/golang/velociraptor/services/hunt_manager"
 	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/velociraptor/vql/acl_managers"
@@ -53,6 +57,12 @@ func (self *ApiServer) GetHuntFlows(
 		return nil, Status(self.verbose, err)
 	}
 
+	result := &api_proto.GetTableResponse{
+		Columns: []string{
+			"ClientId", "Hostname", "FlowId", "StartedTime", "State", "Duration",
+			"TotalBytes", "TotalRows",
+		}}
+
 	scope := vql_subsystem.MakeScope()
 	flow_chan, total_rows, err := hunt_dispatcher.GetFlows(
 		ctx, org_config_obj,
@@ -61,15 +71,11 @@ func (self *ApiServer) GetHuntFlows(
 		},
 		scope, in.HuntId, int(in.StartRow))
 	if err != nil {
-		return nil, Status(self.verbose, err)
+		result.Error = utils.MakeError(err)
+		return result, nil
 	}
 
-	result := &api_proto.GetTableResponse{
-		TotalRows: total_rows,
-		Columns: []string{
-			"ClientId", "Hostname", "FlowId", "StartedTime", "State", "Duration",
-			"TotalBytes", "TotalRows",
-		}}
+	result.TotalRows = total_rows
 
 	for flow := range flow_chan {
 		if flow.Context == nil {
@@ -87,7 +93,7 @@ func (self *ApiServer) GetHuntFlows(
 			flow.Context.TotalCollectedRows,
 		}
 
-		opts := vjson.DefaultEncOpts()
+		opts := json.DefaultEncOpts()
 		serialized, err := json.MarshalWithOptions(row_data, opts)
 		if err != nil {
 			continue
@@ -134,19 +140,23 @@ func (self *ApiServer) GetHuntTable(
 		return nil, Status(self.verbose, err)
 	}
 
-	hunts, total, err := hunt_dispatcher.GetHunts(ctx, org_config_obj, options,
-		int64(in.StartRow), int64(in.Rows))
-	if err != nil {
-		return nil, Status(self.verbose, err)
-	}
-
 	result := &api_proto.GetTableResponse{
-		TotalRows: total,
 		Columns: []string{
 			"State", "Tags", "HuntId",
 			"Description", "Created",
 			"Started", "Expires", "Scheduled", "Creator",
 		}}
+
+	hunts, total, err := hunt_dispatcher.GetHunts(
+		ctx, org_config_obj, options,
+		services.GetHuntOptions{Request: false},
+		int64(in.StartRow), int64(in.Rows))
+	if err != nil {
+		result.Error = utils.MakeError(err)
+		return result, nil
+	}
+
+	result.TotalRows = total
 
 	for _, hunt := range hunts {
 		var total_clients_scheduled uint64
@@ -165,7 +175,7 @@ func (self *ApiServer) GetHuntTable(
 			total_clients_scheduled,
 			hunt.Creator,
 		}
-		opts := vjson.DefaultEncOpts()
+		opts := json.DefaultEncOpts()
 		serialized, err := json.MarshalWithOptions(row_data, opts)
 		if err != nil {
 			continue
@@ -217,7 +227,7 @@ func (self *ApiServer) CreateHunt(
 			"User is not allowed to launch hunts.")
 	}
 
-	// Require the Org Admin permission to launch hunts in a differen
+	// Require the Org Admin permission to launch hunts in a different
 	// org.
 	orgs := in.OrgIds
 	if len(orgs) > 0 {
@@ -299,12 +309,16 @@ func (self *ApiServer) CreateHunt(
 	result.FlowId = in.HuntId
 
 	// Audit message for GUI access
-	services.LogAudit(ctx,
+	err = services.LogAudit(ctx,
 		org_config_obj, principal, "CreateHunt",
 		ordereddict.NewDict().
 			Set("hunt_id", result.FlowId).
 			Set("details", in).
 			Set("orgs", orgs_we_scheduled))
+	if err != nil {
+		logger := logging.GetLogger(org_config_obj, &logging.FrontendComponent)
+		logger.Error("<red>CreateHunt</> %v %v", principal, result.FlowId)
+	}
 
 	return result, nil
 }
@@ -324,8 +338,12 @@ func (self *ApiServer) ModifyHunt(
 	principal := user_record.Name
 
 	permissions := acls.COLLECT_CLIENT
-	if in.State == api_proto.Hunt_RUNNING {
+	switch in.State {
+	case api_proto.Hunt_RUNNING:
 		permissions = acls.START_HUNT
+
+	case api_proto.Hunt_DELETED:
+		permissions = acls.DELETE_RESULTS
 	}
 
 	perm, err := services.CheckAccess(org_config_obj, principal, permissions)
@@ -334,11 +352,15 @@ func (self *ApiServer) ModifyHunt(
 			"User is not allowed to modify hunts.")
 	}
 
-	services.LogAudit(ctx,
+	err = services.LogAudit(ctx,
 		org_config_obj, principal, "ModifyHunt",
 		ordereddict.NewDict().
 			Set("hunt_id", in.HuntId).
 			Set("details", in))
+	if err != nil {
+		logger := logging.GetLogger(org_config_obj, &logging.FrontendComponent)
+		logger.Error("<red>ModifyHunt</> %v %v", principal, in.HuntId)
+	}
 
 	hunt_dispatcher, err := services.GetHuntDispatcher(org_config_obj)
 	if err != nil {
@@ -354,6 +376,7 @@ func (self *ApiServer) ModifyHunt(
 		Expires:     in.Expires,
 		Tags:        in.Tags,
 		User:        principal,
+		Recalculate: in.Recalculate,
 	}
 
 	err = hunt_dispatcher.MutateHunt(ctx, org_config_obj, mutation)
@@ -391,7 +414,9 @@ func (self *ApiServer) ListHunts(
 	}
 
 	result, err := hunt_dispatcher.ListHunts(
-		ctx, org_config_obj, in)
+		ctx, org_config_obj,
+		services.GetHuntOptions{Request: false},
+		in)
 	if err != nil {
 		return nil, Status(self.verbose, err)
 	}
@@ -446,14 +471,19 @@ func (self *ApiServer) GetHunt(
 		return nil, Status(self.verbose, err)
 	}
 
-	result, pres := hunt_dispatcher.GetHunt(ctx, in.HuntId)
+	result, pres := hunt_dispatcher.GetHunt(ctx,
+		services.GetHuntOptions{
+			Request: in.IncludeRequest || in.IncludeTruncatedRequest,
+		},
+		in.HuntId)
 	if !pres {
 		return nil, Status(self.verbose,
 			fmt.Errorf("%w: %v", services.HuntNotFoundError, in.HuntId))
 	}
 
-	if !in.IncludeRequest && result.StartRequest != nil {
+	if in.IncludeTruncatedRequest && result.StartRequest != nil {
 		result.StartRequest.CompiledCollectorArgs = nil
+		truncateHuntRequest(result.StartRequest)
 	}
 
 	return result, nil
@@ -557,7 +587,7 @@ func (self *ApiServer) EstimateHunt(
 	now := uint64(time.Now().UnixNano() / 1000)
 
 	is_client_recent := func(client_id string, seen map[string]bool) {
-		// We dont care about last active status
+		// We don't care about last active status
 		if in.LastActive == 0 {
 			seen[client_id] = true
 			return
@@ -569,107 +599,73 @@ func (self *ApiServer) EstimateHunt(
 		}
 	}
 
-	if in.Condition != nil {
-		labels := in.Condition.GetLabels()
-		if labels != nil && len(labels.Label) > 0 {
-			// Multiple labels imply an OR relationship - if a client
-			// has any of the labels set, it will be scheduled.
-			seen := make(map[string]bool)
-			for _, label := range labels.Label {
-				for entity := range indexer.SearchIndexWithPrefix(
-					ctx, org_config_obj, "label:"+label) {
-					is_client_recent(entity.Entity, seen)
-				}
-			}
-
-			// Remove any excluded labels.
-			if in.Condition.ExcludedLabels != nil {
-				for _, label := range in.Condition.ExcludedLabels.Label {
-					for entity := range indexer.SearchIndexWithPrefix(
-						ctx, org_config_obj, "label:"+label) {
-						delete(seen, entity.Entity)
-					}
-				}
-			}
-
-			return &api_proto.HuntStats{
-				TotalClientsScheduled: uint64(len(seen)),
-			}, nil
-		}
-
-		os_condition := in.Condition.GetOs()
-		if os_condition != nil &&
-			os_condition.Os != api_proto.HuntOsCondition_ALL {
-			seen := make(map[string]bool)
-			os_name := ""
-			switch os_condition.Os {
-			case api_proto.HuntOsCondition_WINDOWS:
-				os_name = "windows"
-			case api_proto.HuntOsCondition_LINUX:
-				os_name = "linux"
-			case api_proto.HuntOsCondition_OSX:
-				os_name = "darwin"
-			}
-
-			client_info_manager, err := services.GetClientInfoManager(org_config_obj)
-			if err != nil {
-				return nil, Status(self.verbose, err)
-			}
-
-			for hit := range indexer.SearchIndexWithPrefix(ctx,
-				org_config_obj, "all") {
-				client_id := hit.Entity
-				client_info, err := client_info_manager.Get(ctx, client_id)
-				if err == nil {
-					if os_name == client_info.System {
-						is_client_recent(hit.Entity, seen)
-					}
-				}
-			}
-
-			// Remove any excluded labels.
-			if in.Condition.ExcludedLabels != nil {
-				for _, label := range in.Condition.ExcludedLabels.Label {
-					for entity := range indexer.SearchIndexWithPrefix(
-						ctx, org_config_obj, "label:"+label) {
-						delete(seen, entity.Entity)
-					}
-				}
-			}
-
-			return &api_proto.HuntStats{
-				TotalClientsScheduled: uint64(len(seen)),
-			}, nil
-		}
-
-		// No condition, just count all the clients.
-		seen := make(map[string]bool)
-		for hit := range indexer.SearchIndexWithPrefix(ctx, org_config_obj, "all") {
-			is_client_recent(hit.Entity, seen)
-		}
-
-		// Remove any excluded labels.
-		if in.Condition.ExcludedLabels != nil {
-			for _, label := range in.Condition.ExcludedLabels.Label {
-				for entity := range indexer.SearchIndexWithPrefix(
-					ctx, org_config_obj, "label:"+label) {
-					delete(seen, entity.Entity)
-				}
-			}
-		}
-
-		return &api_proto.HuntStats{
-			TotalClientsScheduled: uint64(len(seen)),
-		}, nil
+	matcher, err := hunt_manager.ValidateHuntCondition(
+		org_config_obj, in.Condition)
+	if err != nil {
+		return nil, InvalidStatus(err.Error())
 	}
 
-	// No condition, just count all the clients.
+	matches_client_info := func(client_id string) bool {
+		if !matcher.NeedsClientInfo() {
+			return true
+		}
+
+		matched := false
+		_, err := services.GetClientInfoItem(ctx, org_config_obj, client_id,
+			func(record *actions_proto.ClientInfo) (interface{}, error) {
+				matched = matcher.MatchClientInfo(record)
+				return nil, nil
+			})
+		return err == nil && matched
+	}
+
+	// Start from the clients that have any one of the included
+	// labels, or from all the clients when there are none.
+	terms := []string{"all"}
+	labels := in.Condition.GetLabels().GetLabel()
+	if len(labels) > 0 {
+		terms = nil
+		for _, label := range labels {
+			terms = append(terms, "label:"+label)
+		}
+	}
+
 	seen := make(map[string]bool)
-	for hit := range indexer.SearchIndexWithPrefix(ctx, org_config_obj, "all") {
-		is_client_recent(hit.Entity, seen)
+	for _, term := range terms {
+		for hit := range indexer.SearchIndexWithPrefix(
+			ctx, org_config_obj, term) {
+			if !seen[hit.Entity] && matches_client_info(hit.Entity) {
+				is_client_recent(hit.Entity, seen)
+			}
+		}
+	}
+
+	// Remove any excluded labels.
+	for _, label := range in.Condition.GetExcludedLabels().GetLabel() {
+		for entity := range indexer.SearchIndexWithPrefix(
+			ctx, org_config_obj, "label:"+label) {
+			delete(seen, entity.Entity)
+		}
 	}
 
 	return &api_proto.HuntStats{
 		TotalClientsScheduled: uint64(len(seen)),
 	}, nil
+}
+
+func truncateHuntRequest(req *flows_proto.ArtifactCollectorArgs) {
+	if req == nil {
+		return
+	}
+
+	for _, spec := range req.Specs {
+		if spec.Parameters == nil {
+			continue
+		}
+		for _, env := range spec.Parameters.Env {
+			if len(env.Value) > constants.MAX_ENV_TRUNCATE_LIMIT {
+				env.Value = env.Value[:constants.MAX_ENV_TRUNCATE_LIMIT] + " ..."
+			}
+		}
+	}
 }

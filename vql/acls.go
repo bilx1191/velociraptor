@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	"www.velocidex.com/golang/velociraptor/acls"
-	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/vfilter"
 )
 
@@ -22,8 +21,6 @@ type ACLManager interface {
 
 type OrgACLManager interface {
 	CheckAccessInOrg(org_id string, permission ...acls.ACL_PERMISSION) (bool, error)
-
-	SwitchDefaultOrg(config_obj *config_proto.Config)
 }
 
 type PrincipalACLManager interface {
@@ -111,26 +108,6 @@ func CheckAccessWithArgs(scope vfilter.Scope, permissions acls.ACL_PERMISSION,
 	return nil
 }
 
-func CheckFilesystemAccess(scope vfilter.Scope, accessor string) error {
-	switch accessor {
-
-	// These accessor are OK to use at any time.
-	case "data":
-		return nil
-
-		// Direct filestore access only allowed for server
-		// admins.
-	case "filestore", "fs":
-		return CheckAccess(scope, acls.SERVER_ADMIN)
-
-	case "process":
-		return CheckAccess(scope, acls.MACHINE_STATE)
-
-	default:
-		return CheckAccess(scope, acls.FILESYSTEM_READ)
-	}
-}
-
 // Get the principal that is running the query if possible.
 func GetPrincipal(scope vfilter.Scope) string {
 	manager_any, pres := scope.Resolve(ACL_MANAGER_VAR)
@@ -144,4 +121,17 @@ func GetPrincipal(scope vfilter.Scope) string {
 	}
 
 	return manager.GetPrincipal()
+}
+
+// Declares that the plugin requires artifacts that use it to handle
+// more permissions than are actually checked. This happens because in
+// some situation those additional permissions might be implicitly
+// needed.
+//
+// For example, using the query() plugin, an arbitrary query may be
+// run which could use any permission, even those who are not actively
+// checked within the plugin itself. This is a noop function which is
+// just used by the static analysis.
+func ImplyPermissions(...acls.ACL_PERMISSION) {
+
 }

@@ -24,19 +24,20 @@ import (
 	"fmt"
 	"html"
 	"io"
-	"io/ioutil"
-	"math/rand"
 	"net/http"
 	"net/url"
 	"os"
 	"sync/atomic"
 	"time"
 
+	"www.velocidex.com/golang/velociraptor/paths/artifacts"
+	"www.velocidex.com/golang/velociraptor/utils/rand"
+
 	"www.velocidex.com/golang/velociraptor/crypto"
 	"www.velocidex.com/golang/velociraptor/datastore"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
-	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/file_store/path_specs"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
 
@@ -61,11 +62,6 @@ var (
 	currentConnections = promauto.NewGauge(prometheus.GaugeOpts{
 		Name: "client_comms_current_connections",
 		Help: "Number of currently connected clients.",
-	})
-
-	redirectedFrontendCounter = promauto.NewCounter(prometheus.CounterOpts{
-		Name: "frontend_redirect_count",
-		Help: "Number of times the frontend redirected.",
 	})
 
 	sendCounter = promauto.NewCounter(prometheus.CounterOpts{
@@ -161,7 +157,11 @@ func PrepareFrontendMux(
 	// from the filestore.
 	router.Handle(base+"/public/", GetLoggingHandler(config_obj, "/public")(
 		http.StripPrefix(base,
-			downloadPublic(config_obj, []string{"public"}))))
+			downloadPublic(config_obj, [][]string{
+				// Allow all files in the public directory to be
+				// accessible.
+				[]string{"public"},
+			}))))
 
 	return nil
 }
@@ -371,13 +371,13 @@ func receive_client_messages(
 			}
 
 			// Very few Unauthenticated client messages are valid
-			// - currently only enrolment requests.
+			// - currently only enrollment requests.
 			if !message_info.Authenticated {
 				err := server_obj.ProcessUnauthenticatedMessages(
 					req.Context(), config_obj, message_info)
 				if err == nil {
 					// We need to indicate to the client
-					// to start the enrolment
+					// to start the enrollment
 					// process. Since the client can not
 					// read anything from us (because we
 					// can not encrypt for it), we
@@ -511,8 +511,7 @@ func send_client_messages(
 
 			sendCounter.Inc()
 
-			body, err := ioutil.ReadAll(
-				io.LimitReader(req.Body, constants.MAX_MEMORY))
+			body, err := utils.ReadAllWithLimit(req.Body, constants.MAX_MEMORY)
 			if err != nil {
 				server_obj.Error("Unable to read body: %v", err)
 				http.Error(w, "", http.StatusServiceUnavailable)
@@ -555,19 +554,13 @@ func send_client_messages(
 			// Must be before the Process() call to prevent race.
 			source := message_info.Source
 
-			client_info_manager, err := services.GetClientInfoManager(org_config_obj)
-			if err != nil {
-				http.Error(w, "", http.StatusServiceUnavailable)
-				return
-			}
-
-			// If client is not known, make it enrol. This can happen for
+			// If client is not known, make it enroll. This can happen for
 			// example, when the client was just deleted, but we still
 			// have ciphers cached to it - the client is not known but we
 			// can still verify the comms as authenticated. NOTE: this
 			// check should be very quick since it is just a lookup in the
 			// client info manager's LRU.
-			_, err = client_info_manager.Get(ctx, source)
+			_, err = services.GetClientInfoItem(ctx, org_config_obj, source, services.CheckForPresence)
 			if err != nil {
 				journal, err := services.GetJournal(org_config_obj)
 				if err != nil {
@@ -580,7 +573,8 @@ func send_client_messages(
 					[]*ordereddict.Dict{
 						ordereddict.NewDict().
 							Set("ClientId", source)},
-					"Server.Internal.Enrollment", source, "")
+					artifacts.ENROLLMENT_QUEUE.
+						WithSuperUser().WithFrom(source))
 				if err != nil {
 					http.Error(w, "", http.StatusServiceUnavailable)
 					return
@@ -606,9 +600,10 @@ func send_client_messages(
 						Set("ClientId", source).
 						Set("RemoteAddr", message_info.RemoteAddr).
 						Set("UserAgent", req.UserAgent())
-					journal.PushRowsToArtifactAsync(ctx, org_config_obj,
-						info,
-						"Server.Internal.ClientConflict")
+					journal.PushRowsToArtifactAsync(
+						ctx, org_config_obj, info,
+						artifacts.CLIENT_CONFLICT.
+							WithSuperUser().WithFrom(source))
 				}
 
 				http.Error(w, "Another Client connection exists. "+
@@ -707,7 +702,7 @@ func send_client_messages(
 					return
 
 					// Write a pad message every 10 seconds
-					// to keep the conenction alive.
+					// to keep the connection alive.
 				case <-time.After(10 * time.Second):
 					_, err := w.Write(serialized_pad)
 					if err != nil {
@@ -728,9 +723,9 @@ func GetLoggingHandler(config_obj *config_proto.Config,
 		return api_utils.HandlerFunc(nil,
 			func(w http.ResponseWriter, r *http.Request) {
 				rec := &http_utils.StatusRecorder{
-					w,
-					w.(http.Flusher),
-					200, nil}
+					ResponseWriter: w,
+					Flusher:        w.(http.Flusher),
+					Status:         200}
 
 				defer func() {
 					logger.WithFields(
@@ -748,25 +743,56 @@ func GetLoggingHandler(config_obj *config_proto.Config,
 	}
 }
 
+// A handler that makes parts of the file store available for
+// download. This is used to directly download e.g. attachments in
+// notebooks.
 func downloadPublic(
-	config_obj *config_proto.Config, prefix []string) http.Handler {
+	config_obj *config_proto.Config, patterns [][]string) http.Handler {
 	return api_utils.HandlerFunc(nil,
 		func(w http.ResponseWriter, r *http.Request) {
-			path_spec := paths.FSPathSpecFromClientPath(r.URL.Path)
-			components := path_spec.Components()
+			components := utils.SplitComponents(r.URL.Path)
 
 			// make sure the prefix is correct
-			for i, p := range prefix {
-				if len(components) <= i || p != components[i] {
-					returnError(config_obj, w, 404, notFoundError)
+			if !path_specs.MatchComponentPattern(components, patterns) {
+				returnError(config_obj, w, 404, notFoundError)
+				return
+			}
+
+			org_config_obj := config_obj
+
+			// NOTE: It would be nice to pass the nonce as a query
+			// parameter but the http_client() plugin had a bug where
+			// query parameters were stripped. This is a workaround to
+			// support older clients.
+
+			// The second component may be the nonce.
+			if len(components) >= 3 {
+				nonce := components[1]
+				org_manager, err := services.GetOrgManager()
+				if err != nil {
+					returnError(config_obj, w, http.StatusUnauthorized, err)
 					return
+				}
+
+				// If a nonce is specified deal with an org directory.
+
+				org_id, err := org_manager.OrgIdByNonce(nonce)
+				if err == nil {
+					// Strip the nonce from the components list.
+					components = append([]string{components[0]}, components[2:]...)
+					org_config_obj, err = org_manager.GetOrgConfig(org_id)
+					if err != nil {
+						returnError(config_obj, w, http.StatusUnauthorized, err)
+						return
+					}
 				}
 			}
 
-			file_store_factory := file_store.GetFileStore(config_obj)
+			path_spec := path_specs.FromGenericComponentList(components)
+			file_store_factory := file_store.GetFileStore(org_config_obj)
 			fd, err := file_store_factory.ReadFile(path_spec)
 			if err != nil {
-				returnError(config_obj, w, 404, err)
+				returnError(org_config_obj, w, 404, err)
 				return
 			}
 
@@ -778,7 +804,7 @@ func downloadPublic(
 			w.Header().Set("Content-Type", "binary/octet-stream")
 			w.WriteHeader(200)
 
-			utils.Copy(r.Context(), w, fd)
+			_, _ = utils.Copy(r.Context(), w, fd)
 		})
 }
 

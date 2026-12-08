@@ -36,10 +36,12 @@ type FlowContext struct {
 	req *crypto_proto.FlowRequest
 
 	// Flow wide totals
-	total_rows           uint64
-	total_uploaded_bytes uint64
-	total_logs           uint64
-	logs_disabled        bool
+	total_rows               uint64
+	total_uploaded_bytes     uint64
+	total_jsonl_bytes        map[string]uint64
+	total_logs               uint64
+	logs_disabled            bool
+	transactions_outstanding uint64
 
 	// Send the messages to this channel
 	output chan *crypto_proto.VeloMessage
@@ -67,7 +69,7 @@ type FlowContext struct {
 	error_message     string // If an error occurs trap the error message
 
 	last_stats_timestamp uint64
-	frequency_msec       uint64
+	frequency_ns         uint64
 
 	// We ensure to only send the final flow complete message
 	// once. This will trigger a System.Flow.Completion event on the
@@ -91,40 +93,48 @@ func newFlowContext(ctx context.Context,
 
 	// How often do we send a FlowStat message to sync the server's
 	// flow progress stat.
-	frequency_msec := uint64(5000)
+	frequency := 5 * time.Second
 	if config_obj != nil &&
 		config_obj.Client != nil &&
 		config_obj.Client.DefaultServerFlowStatsUpdate > 0 {
-		frequency_msec = config_obj.Client.DefaultServerFlowStatsUpdate
+		frequency = time.Second * time.Duration(
+			config_obj.Client.DefaultServerFlowStatsUpdate)
 	}
+
 	if req.FlowRequest.FlowUpdateTime > 0 {
-		frequency_msec = req.FlowRequest.FlowUpdateTime
+		frequency = time.Second * time.Duration(
+			req.FlowRequest.FlowUpdateTime)
 	}
 
 	// Default is set by config file
-	batch_delay := uint64(5000)
+	batch_delay := 5 * time.Second
 	if config_obj != nil &&
 		config_obj.Frontend != nil &&
 		config_obj.Frontend.Resources != nil &&
 		config_obj.Frontend.Resources.DefaultLogBatchTime > 0 {
-		batch_delay = config_obj.Frontend.Resources.DefaultLogBatchTime
+		batch_delay = time.Millisecond *
+			time.Duration(config_obj.Frontend.Resources.DefaultLogBatchTime)
 	}
+
 	if req.FlowRequest.LogBatchTime > 0 {
-		batch_delay = req.FlowRequest.LogBatchTime
+		batch_delay = time.Millisecond *
+			time.Duration(req.FlowRequest.LogBatchTime)
 	}
 
 	// Allow the flow to be cancelled.
 	sub_ctx, cancel := context.WithCancel(ctx)
 	self := &FlowContext{
-		ctx:            sub_ctx,
-		cancel:         cancel,
-		wg:             &sync.WaitGroup{},
-		output:         output,
-		req:            req.FlowRequest,
-		frequency_msec: frequency_msec,
-		config_obj:     config_obj,
-		flow_id:        flow_id,
-		owner:          owner,
+		ctx:               sub_ctx,
+		cancel:            cancel,
+		wg:                &sync.WaitGroup{},
+		output:            output,
+		req:               req.FlowRequest,
+		frequency_ns:      uint64(frequency.Nanoseconds()),
+		config_obj:        config_obj,
+		flow_id:           flow_id,
+		owner:             owner,
+		total_jsonl_bytes: make(map[string]uint64),
+
 		// Disable checkpoints for now since the server will get the
 		// flow state anyway.
 		// checkpoint:     makeCheckpoint(config_obj, flow_id),
@@ -136,7 +146,7 @@ func newFlowContext(ctx context.Context,
 			case <-sub_ctx.Done():
 				return
 
-			case <-time.After(time.Duration(batch_delay) * time.Millisecond):
+			case <-time.After(batch_delay):
 				stats := self.MaybeSendStats()
 				if stats != nil {
 					select {
@@ -169,6 +179,7 @@ func (self *FlowContext) isFlowComplete() bool {
 		return false
 	}
 
+	// We are only complete when *all* the responders are complete!
 	for _, r := range self.responders {
 		if !r.IsComplete() {
 			return false
@@ -189,6 +200,23 @@ func (self *FlowContext) ChargeRows(rows uint64) error {
 
 	}
 	return nil
+}
+
+func (self *FlowContext) GetJSONLBytes(name string) uint64 {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	count := self.total_jsonl_bytes[name]
+	return count
+}
+
+func (self *FlowContext) ChargeJSONLBytes(name string, bytes uint64) {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	count := self.total_jsonl_bytes[name]
+	count += bytes
+	self.total_jsonl_bytes[name] = count
 }
 
 func (self *FlowContext) ChargeBytes(bytes uint64) error {
@@ -221,7 +249,7 @@ func (self *FlowContext) _Cancel() {
 	}
 
 	self.addLogMessage("ERROR",
-		fmt.Sprintf("Cancelled all inflight queries for flow %v", self.flow_id))
+		fmt.Sprintf("Cancelled all in-flight queries for flow %v", self.flow_id))
 
 	self._Close()
 }
@@ -244,7 +272,7 @@ func (self *FlowContext) _Close() {
 		os.Remove(self.checkpoint)
 
 		writeback_service := writeback.GetWritebackService()
-		writeback_service.MutateWriteback(self.config_obj,
+		_ = writeback_service.MutateWriteback(self.config_obj,
 			func(wb *config_proto.Writeback) error {
 				new_list := make([]*config_proto.FlowCheckPoint,
 					0, len(wb.Checkpoints))
@@ -304,9 +332,10 @@ func (self *FlowContext) FlushLogMessages(ctx context.Context) {
 }
 
 func (self *FlowContext) flushLogMessages(ctx context.Context) {
+	var messages []*crypto_proto.VeloMessage
 	buf, id, count, error_message := self.getLogMessages()
 	if len(buf) > 0 {
-		self.output <- &crypto_proto.VeloMessage{
+		messages = append(messages, &crypto_proto.VeloMessage{
 			SessionId: self.flow_id,
 			RequestId: constants.LOG_SINK,
 			LogMessage: &crypto_proto.LogMessage{
@@ -314,8 +343,21 @@ func (self *FlowContext) flushLogMessages(ctx context.Context) {
 				NumberOfRows: count,
 				Jsonl:        string(buf),
 				ErrorMessage: error_message,
-			}}
+			}})
 	}
+
+	// Dump the messages to the output in the background so we do not
+	// block the locks for too long.
+	go func() {
+		for _, msg := range messages {
+			select {
+			case <-ctx.Done():
+				return
+
+			case self.output <- msg:
+			}
+		}
+	}()
 }
 
 // Alert messages are sent in their own packet because the server will
@@ -337,7 +379,7 @@ func (self *FlowContext) sendAlertMessage(
 			Id:           int64(id),
 			NumberOfRows: 1,
 			Jsonl: json.Format(
-				"{\"client_time\":%d,\"level\":%q,\"message\":%q}\n",
+				`{"client_time":%d,"level":%q,"message":%q}`+"\n",
 				int(utils.GetTime().Now().Unix()), level, msg),
 			Level: logging.ALERT,
 		}}
@@ -377,7 +419,7 @@ func (self *FlowContext) AddLogMessage(
 func (self *FlowContext) addLogMessage(level string, msg string) {
 	self.log_message_count++
 	self.log_messages = append(self.log_messages, json.Format(
-		"{\"client_time\":%d,\"level\":%q,\"message\":%q}\n",
+		`{"client_time":%d,"level":%q,"message":%q}`+"\n",
 		int(utils.GetTime().Now().Unix()), level, msg)...)
 }
 
@@ -396,7 +438,8 @@ func (self *FlowContext) NewResponder(
 	// Done in the Close() method.
 	self.wg.Add(1)
 	responder := newFlowResponder(
-		self.ctx, self.config_obj, self.wg, self.output, self)
+		self.ctx, self.config_obj, self.wg, self.output,
+		self.req, self)
 	self.responders = append(self.responders, responder)
 
 	return self.ctx, responder
@@ -413,10 +456,10 @@ func (self *FlowContext) MaybeSendStats() *crypto_proto.VeloMessage {
 		return nil
 	}
 
-	now := uint64(utils.GetTime().Now().UnixNano() / 1000)
+	now := uint64(utils.GetTime().Now().UnixNano())
 	last_timestamp := self.last_stats_timestamp
 	if self.isFlowComplete() ||
-		now-last_timestamp > self.frequency_msec {
+		now-last_timestamp > self.frequency_ns {
 		self.last_stats_timestamp = now
 		return self.getStats()
 	}
@@ -485,7 +528,9 @@ func (self *FlowContext) getStats() *crypto_proto.VeloMessage {
 	result := &crypto_proto.VeloMessage{
 		SessionId: self.flow_id,
 		RequestId: constants.STATS_SINK,
-		FlowStats: &crypto_proto.FlowStats{},
+		FlowStats: &crypto_proto.FlowStats{
+			TransactionsOutstanding: self.transactions_outstanding,
+		},
 	}
 
 	// Fill in all the responder's stats.
@@ -507,11 +552,25 @@ func (self *FlowContext) getStats() *crypto_proto.VeloMessage {
 			fd, err := os.OpenFile(self.checkpoint,
 				os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0660)
 			if err == nil {
-				fd.Write(serialized)
+				_, _ = fd.Write(serialized)
 			}
 			fd.Close()
 		}
 	}
 
 	return result
+}
+
+func (self *FlowContext) IncTransaction() {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	self.transactions_outstanding++
+}
+
+func (self *FlowContext) DecTransaction() {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	self.transactions_outstanding--
 }

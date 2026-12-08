@@ -96,15 +96,34 @@ sources:
   - name: A good suggestion.
     type: vql_suggestion
     template: SELECT * FROM info()
+`, `
+name: MultipleNotebooks
+type: CLIENT
+sources:
+- name: Part1
+  notebook:
+  - name: Test1
+    type: vql
+    template: |
+       SELECT * FROM info()
+
+- name: Part2
+  notebook:
+  - name: Test1
+    type: vql
+    template: |
+       SELECT * FROM info()
 `}
 
 type checker func(t *testing.T, response *artifacts_proto.Artifact, spec *flows_proto.ArtifactSpec)
 
-var (
-	initialTestCases = []struct {
-		req   *api_proto.NotebookMetadata
-		check checker
-	}{
+type notebookTestCase struct {
+	req   *api_proto.NotebookMetadata
+	check checker
+}
+
+func initialTestCases(client_id string) []notebookTestCase {
+	return []notebookTestCase{
 		{
 			req: &api_proto.NotebookMetadata{
 				Name:        "Unspecified Artifacts",
@@ -112,7 +131,9 @@ var (
 			},
 			check: func(t *testing.T, response *artifacts_proto.Artifact,
 				spec *flows_proto.ArtifactSpec) {
-				AssertDictRegex(t, "Welcome to Velociraptor", "Sources.0.Notebook.0.Template", response)
+				AssertDictRegex(t,
+					"Welcome to Velociraptor",
+					"Sources.0.Notebook.0.Template", response)
 			},
 		},
 
@@ -123,7 +144,7 @@ var (
 				// Client notebooks have predetermined notebook id. This
 				// should cause the PrivateNotebook to add client id and
 				// flow id to the artifact parameters.
-				NotebookId:  "N.F.1234-C.1235",
+				NotebookId:  "N.F.1234-" + client_id,
 				Description: "Notebook based on a client artifact with no custom notebooks.",
 				Artifacts:   []string{"Generic.Client.Info"},
 			},
@@ -135,11 +156,11 @@ var (
 				AssertDictRegex(t, "1982-12-10", "Parameters.0.Default", artifact)
 
 				// ClientId and Flow ID are added
-				AssertDictRegex(t, "ClientId", "Parameters.2.Name", artifact)
-				AssertDictRegex(t, "C.1235", "Parameters.2.Default", artifact)
+				AssertDictRegex(t, "ClientId", "Parameters.1.Name", artifact)
+				AssertDictRegex(t, client_id, "Parameters.1.Default", artifact)
 
-				AssertDictRegex(t, "FlowId", "Parameters.3.Name", artifact)
-				AssertDictRegex(t, "F.1234", "Parameters.3.Default", artifact)
+				AssertDictRegex(t, "FlowId", "Parameters.2.Name", artifact)
+				AssertDictRegex(t, "F.1234", "Parameters.2.Default", artifact)
 
 				// But the spec contains the actual collected data
 				AssertDictRegex(t, "FirstParameter", "Parameters.Env.0.Key", spec)
@@ -149,7 +170,7 @@ var (
 		{
 			req: &api_proto.NotebookMetadata{
 				Name:        "Custom.Generic.Client.Info",
-				NotebookId:  "N.F.1235-C.1235",
+				NotebookId:  "N.F.1235-" + client_id,
 				Description: "Based on custom notebook cells",
 				Artifacts:   []string{"Custom.Generic.Client.Info"},
 			},
@@ -163,7 +184,7 @@ var (
 			req: &api_proto.NotebookMetadata{
 				Name:        "EventArtifact",
 				Description: "Building a notebook from an event artifact adds StartTime and EndTime",
-				NotebookId:  "N.E.Generic.Events-C.1235",
+				NotebookId:  "N.E.Generic.Events-" + client_id,
 				Artifacts:   []string{"Generic.Events"},
 				Env: []*api_proto.Env{{
 					Key: "StartTime", Value: "2020-01-10",
@@ -173,8 +194,10 @@ var (
 				spec *flows_proto.ArtifactSpec) {
 
 				// StartTime and EndTime are added as parameters
-				AssertDictRegex(t, "StartTime", "Parameters.3.Name", artifact)
-				AssertDictRegex(t, "EndTime", "Parameters.4.Name", artifact)
+				AssertDictRegex(t, "Arg1", "Parameters.0.Name", artifact)
+				AssertDictRegex(t, "ClientId", "Parameters.1.Name", artifact)
+				AssertDictRegex(t, "StartTime", "Parameters.2.Name", artifact)
+				AssertDictRegex(t, "EndTime", "Parameters.3.Name", artifact)
 
 				// The Value of StartTime in the spec comes from the
 				// Env of the request.
@@ -190,7 +213,7 @@ var (
 			req: &api_proto.NotebookMetadata{
 				Name:        "EventArtifact Default",
 				Description: "Building a notebook from an event artifact without custom notebooks. This should populate the spec from the installed client event monitoring table.",
-				NotebookId:  "N.E.Generic.Events-C.1235",
+				NotebookId:  "N.E.Generic.Events-" + client_id,
 				Artifacts:   []string{"Generic.Events"},
 				Env: []*api_proto.Env{
 					{Key: "StartTime", Value: "2024-10"},
@@ -244,12 +267,12 @@ var (
 				spec *flows_proto.ArtifactSpec) {
 
 				// HuntId is added
-				AssertDictRegex(t, "HuntId", "Parameters.2.Name", artifact)
-				AssertDictRegex(t, "H.1234", "Parameters.2.Default", artifact)
+				AssertDictRegex(t, "HuntId", "Parameters.1.Name", artifact)
+				AssertDictRegex(t, "H.1234", "Parameters.1.Default", artifact)
 
 				// Spec has the value from the hunt object
-				AssertDictRegex(t, "FirstParameter", "Parameters.Env.0.Key", spec)
-				AssertDictRegex(t, "2021-11", "Parameters.Env.0.Value", spec)
+				AssertDictRegex(t, "FirstParameter", "Parameters.Env.1.Key", spec)
+				AssertDictRegex(t, "2021-11", "Parameters.Env.1.Value", spec)
 
 			},
 		},
@@ -281,8 +304,15 @@ var (
 				AssertDictRegex(t, "vql", "Sources.0.Notebook.1.Type", artifact)
 			},
 		},
+		{
+			req: &api_proto.NotebookMetadata{
+				Name:        "Notebook with multiple sources",
+				Description: "Adding multiple sources and notebook should update ArtifactName for each source",
+				Artifacts:   []string{"MultipleNotebooks"},
+			},
+		},
 	}
-)
+}
 
 func (self *NotebookManagerTestSuite) createFlow(
 	flow_id, client_id, artifact string) {
@@ -294,8 +324,9 @@ func (self *NotebookManagerTestSuite) createFlow(
 	assert.NoError(self.T(), err)
 	_, err = hunt_dispatcher.CreateHunt(self.Ctx, self.ConfigObj,
 		acl_manager, &api_proto.Hunt{
-			HuntId: "H.1234",
-			State:  api_proto.Hunt_RUNNING,
+			HuntId:  "H.1234",
+			Creator: "User",
+			State:   api_proto.Hunt_RUNNING,
 			StartRequest: &flows_proto.ArtifactCollectorArgs{
 				Artifacts: []string{"Generic.Client.Info"},
 				Specs: []*flows_proto.ArtifactSpec{{
@@ -361,17 +392,13 @@ func (self *NotebookManagerTestSuite) createFlow(
 func (self *NotebookManagerTestSuite) TestInitialNotebook() {
 	self.LoadArtifacts(InitialArtifacts...)
 
-	self.createFlow("F.1234", "C.1235", "Generic.Client.Info")
-	self.createFlow("F.1235", "C.1235", "Custom.Generic.Client.Info")
+	self.createFlow("F.1234", self.client_id, "Generic.Client.Info")
+	self.createFlow("F.1235", self.client_id, "Custom.Generic.Client.Info")
 
 	golden := ordereddict.NewDict()
-	for _, tc := range initialTestCases {
+	for _, tc := range initialTestCases(self.client_id) {
 		req := tc.req
 		golden.Set(req.Name+" Request", proto.Clone(req))
-
-		if req.Name == "Create GlobalNotebook" {
-			utils.DlvBreak()
-		}
 
 		artifact, out, err := notebook.CalculateNotebookArtifact(
 			self.Ctx, self.ConfigObj, req)
@@ -405,7 +432,8 @@ func AssertDictRegex(t *testing.T, regex, selector string, item protoreflect.Pro
 func GetField(selector string, item protoreflect.ProtoMessage) string {
 	scope := vql_subsystem.MakeScope()
 	ctx := context.Background()
-	var result interface{} = vfilter.RowToDict(ctx, scope, proto.Clone(item))
+	var result interface{} = vfilter.RowToDict(
+		ctx, scope, proto.Clone(item)).SetCaseInsensitive()
 	var pres bool
 
 	for _, member := range strings.Split(selector, ".") {

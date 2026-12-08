@@ -1,7 +1,7 @@
 name: Server.Monitoring.TimesketchUpload
 description: |
-  This artifact will automatically upload any Velociraptor timelines to Timesketch.
-
+   Watches for creation of new Velociraptor timelines and
+   automatically uploads matching ones to Timesketch.
 
 type: SERVER_EVENT
 
@@ -21,7 +21,7 @@ parameters:
   - name: TimesketchCLICommand
     default: "timesketch"
     description: |
-      The path to the timesketch cli binary. If you installed in a
+      The path to the Timesketch CLI binary. If you installed in a
       virtual environment this will be inside that environment.
 
 required_permissions:
@@ -32,6 +32,7 @@ imports:
 
 sources:
   - query: |
+      // linter: symbol_mask_warn:"timelines"
       SELECT * FROM foreach(row={
          SELECT NotebookId, SuperTimelineName, Timeline
          FROM watch_monitoring(artifact="Server.Internal.TimelineAdd")

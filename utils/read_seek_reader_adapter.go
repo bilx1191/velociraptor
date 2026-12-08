@@ -3,6 +3,7 @@ package utils
 import (
 	"errors"
 	"io"
+	"sync"
 )
 
 type Closer interface {
@@ -10,6 +11,7 @@ type Closer interface {
 }
 
 type ReadSeekReaderAdapter struct {
+	mu     sync.Mutex
 	reader io.ReaderAt
 	offset int64
 	size   int64
@@ -18,7 +20,20 @@ type ReadSeekReaderAdapter struct {
 	closer func()
 }
 
-func (self ReadSeekReaderAdapter) Close() error {
+func (self *ReadSeekReaderAdapter) Flush() {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	switch t := self.reader.(type) {
+	case Flusher:
+		t.Flush()
+	}
+}
+
+func (self *ReadSeekReaderAdapter) Close() error {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
 	// Try to close our delegate if possible
 	switch t := self.reader.(type) {
 	case Flusher:
@@ -38,6 +53,9 @@ func (self ReadSeekReaderAdapter) Close() error {
 }
 
 func (self *ReadSeekReaderAdapter) Read(buf []byte) (int, error) {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
 	if self.eof {
 		return 0, io.EOF
 	}
@@ -49,6 +67,9 @@ func (self *ReadSeekReaderAdapter) Read(buf []byte) (int, error) {
 	// This read would exceed the size, so we read up to the size and
 	// flag the eof.
 	if self.size > 0 && self.offset+int64(len(buf)) > self.size {
+		if self.size-self.offset < 0 {
+			return 0, io.EOF
+		}
 		buf = buf[:self.size-self.offset]
 		self.eof = true
 	}
@@ -63,7 +84,38 @@ func (self *ReadSeekReaderAdapter) Read(buf []byte) (int, error) {
 	return n, err
 }
 
+// ReadAt reads from the delegate without changing the current offset
+// or the EOF state used by Read(), so reading past the end does not
+// cause later reads to fail.
+func (self *ReadSeekReaderAdapter) ReadAt(buf []byte, offset int64) (int, error) {
+	self.mu.Lock()
+	size := self.size
+	self.mu.Unlock()
+
+	if offset < 0 {
+		return 0, IOError
+	}
+
+	if size > 0 {
+		if offset >= size {
+			return 0, io.EOF
+		}
+		if offset+int64(len(buf)) > size {
+			n, err := self.reader.ReadAt(buf[:size-offset], offset)
+			if err == nil {
+				err = io.EOF
+			}
+			return n, err
+		}
+	}
+
+	return self.reader.ReadAt(buf, offset)
+}
+
 func (self *ReadSeekReaderAdapter) SetSize(size int64) {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
 	self.size = size
 }
 
@@ -75,6 +127,9 @@ func (self *ReadSeekReaderAdapter) Seek(offset int64, whence int) (int64, error)
 	if whence != 0 {
 		return 0, errors.New("Unsupported whence")
 	}
+
+	self.mu.Lock()
+	defer self.mu.Unlock()
 
 	self.offset = offset
 	return offset, nil

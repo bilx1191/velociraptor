@@ -48,6 +48,26 @@ checks = [Check(re=re.compile("ioutil.TempFile"),
           Check(re=re.compile("httptest.NewTLSServer"),
                 allowed=re.compile("vtesting/tls"),
                 replaced="/vtesting/NewTLSServer"),
+
+          # Use our version of paged reader
+          Check(re=re.compile("ntfs.NewPagedReader"),
+                allowed=re.compile("utils.NewPagedReader"),
+                replaced="utils.NewPagedReader"),
+
+
+          # We can not use the slices package because it does not
+          # exist on go 1.20 so the legacy build will fail.
+          Check(re=re.compile("slices\\.(.+)"),
+                allowed=re.compile("Use append()"),
+                replaced="Use built in operations append and avoid slices package"),
+
+          Check(re=re.compile("math/rand"),
+                allowed=re.compile("utils/rand"),
+                replaced="/utils/rand"),
+
+          Check(re=re.compile("ioutil.ReadAll"),
+                allowed=re.compile("magefile.go|/utils/copy|_test.go$"),
+                replaced="utils.ReadAllWithCtx"),
           ]
 
 def DiscoverAPI(path):

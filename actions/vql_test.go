@@ -17,8 +17,9 @@ import (
 	"www.velocidex.com/golang/velociraptor/vtesting/assert"
 
 	// For execve and query
-	_ "www.velocidex.com/golang/velociraptor/vql/common"
+	_ "www.velocidex.com/golang/velociraptor/vql/protocols"
 	_ "www.velocidex.com/golang/velociraptor/vql/tools"
+	_ "www.velocidex.com/golang/velociraptor/vql/tools/shell"
 )
 
 type ClientVQLTestSuite struct {
@@ -113,8 +114,8 @@ func (self *ClientVQLTestSuite) TestDependentArtifacts() {
 	var responses []*crypto_proto.VeloMessage
 	vtesting.WaitUntil(5*time.Second, self.T(), func() bool {
 		responses = resp.Drain.Messages()
-		return "{\"X\":1,\"_Source\":\"Custom.Foo.Bar.Baz.A\"}\n" ==
-			getVQLResponse(responses)
+		return getVQLResponse(responses) ==
+			"Target: Query, JSONL: {\"X\":1,\"_Source\":\"Custom.Foo.Bar.Baz.A\"}\n\n"
 	})
 }
 
@@ -152,7 +153,6 @@ func (self *ClientVQLTestSuite) TestExecve() {
 				{
 					Name: "Query",
 					VQL:  "SELECT * FROM execve(argv='ls')",
-					//					VQL:  "SELECT * FROM query(query={ SELECT * FROM execve(argv='ls') })",
 				},
 			},
 		})
@@ -211,25 +211,40 @@ func (self *ClientVQLTestSuite) TestMaxWait() {
 		}))
 }
 
-func getLogs(responses []*crypto_proto.VeloMessage) string {
-	result := ""
-	for _, item := range responses {
-		if item.LogMessage != nil {
-			result += item.LogMessage.Jsonl + "\n"
-		}
-	}
+func (self *ClientVQLTestSuite) TestTimeout() {
+	assert.True(self.T(), test_utils.Retry(self.T(), 5, time.Millisecond*500,
+		func(r *test_utils.R) {
+			resp := responder.TestResponderWithFlowId(self.ConfigObj, "TestTimeout")
 
-	return result
-}
+			actions.VQLClientAction{}.StartQuery(self.ConfigObj, self.Sm.Ctx, resp,
+				&actions_proto.VQLCollectorArgs{
+					MaxRow:  1000,
+					MaxWait: 1,
+					Query: []*actions_proto.VQLRequest{
+						{
+							VQL: "LET _ <= sleep(time=400)",
+						},
+						{
+							Name: "Query",
+							VQL:  "SELECT sleep(time=400) FROM scope()",
+						},
+					},
+					Timeout: 1,
+				})
 
-func getVQLResponse(responses []*crypto_proto.VeloMessage) string {
-	for _, item := range responses {
-		if item.VQLResponse != nil {
-			return item.VQLResponse.JSONLResponse
-		}
-	}
+			var responses []*crypto_proto.VeloMessage
 
-	return ""
+			vtesting.WaitUntil(5*time.Second, r, func() bool {
+				responses = resp.Drain.Messages()
+				for _, r := range responses {
+					if r.LogMessage != nil &&
+						strings.Contains(r.LogMessage.Jsonl, "Query timed out after") {
+						return true
+					}
+				}
+				return false
+			})
+		}))
 }
 
 func TestClientVQL(t *testing.T) {

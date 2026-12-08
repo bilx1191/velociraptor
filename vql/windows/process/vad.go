@@ -1,5 +1,7 @@
-//go:build windows && amd64 && cgo
-// +build windows,amd64,cgo
+//go:build windows && (amd64 || arm64) && cgo
+// +build windows
+// +build amd64 arm64
+// +build cgo
 
 package process
 
@@ -52,7 +54,7 @@ func (self ModulesPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("modules", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "modules", args)()
 
 		err := vql_subsystem.CheckAccess(scope, acls.MACHINE_STATE)
 		if err != nil {
@@ -113,7 +115,7 @@ func (self VADPlugin) Call(
 		defer close(output_chan)
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
-		defer vql_subsystem.RegisterMonitor("vad", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "vad", args)()
 		defer vql_subsystem.CheckForPanic(scope, "vad")
 
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)

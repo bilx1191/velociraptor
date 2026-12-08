@@ -8,9 +8,9 @@ import (
 	"sync"
 
 	"github.com/Velocidex/ordereddict"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/utils"
-	"www.velocidex.com/golang/velociraptor/utils/tempfile"
 	utils_tempfile "www.velocidex.com/golang/velociraptor/utils/tempfile"
 	"www.velocidex.com/golang/vfilter"
 	vsort "www.velocidex.com/golang/vfilter/sort"
@@ -86,7 +86,6 @@ type MergeSorterCtx struct {
 
 	// Fallback size to files
 	ChunkSize int
-	idx       int
 }
 
 func (self *MergeSorterCtx) addProvider(p provider) {
@@ -180,7 +179,10 @@ func (self *MergeSorterCtx) Merge(ctx context.Context, output_chan chan types.Ro
 			}
 
 			if self.memory_sorter.Desc {
-				if self.memory_sorter.Scope.Gt(value, smallest_value) {
+				// Compare with Lt like the in memory sorter that
+				// ordered each chunk. Gt can disagree with it for
+				// mixed types, e.g. Gt("", 5) is true.
+				if self.memory_sorter.Scope.Lt(smallest_value, value) {
 					smallest_value = value
 					smallest_row = row
 					smallest_idx = i
@@ -201,7 +203,7 @@ func (self *MergeSorterCtx) Merge(ctx context.Context, output_chan chan types.Ro
 		}
 
 		// Consume the value from the provider with the
-		// smallers value.
+		// smallest value.
 		self.merge_files[smallest_idx].Consume()
 
 		// otherwise push the value on
@@ -299,7 +301,7 @@ func (self *dataFile) prepareFile(scope vfilter.Scope, items []vfilter.Row) {
 	go func() {
 		defer self.mu.Unlock()
 
-		tmpfile, err := tempfile.TempFile("vql")
+		tmpfile, err := utils_tempfile.TempFile("vql")
 		if err != nil {
 			scope.Log("Unable to create tempfile: %v", err)
 			return
@@ -328,7 +330,7 @@ func (self *dataFile) prepareFile(scope vfilter.Scope, items []vfilter.Row) {
 		}
 
 		self.fd = fd
-		self.reader = bufio.NewReader(fd)
+		self.reader = bufio.NewReaderSize(fd, constants.BLOCK_SIZE)
 
 		self._Consume()
 	}()

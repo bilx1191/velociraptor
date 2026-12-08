@@ -17,8 +17,9 @@ type ProcessTrackerUpdater struct{}
 
 func (self ProcessTrackerUpdater) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name: "process_tracker_updates",
-		Doc:  "Get the process tracker update events from the global process tracker.",
+		Name:     "process_tracker_updates",
+		Doc:      "Get the process tracker update events from the global process tracker.",
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -33,7 +34,7 @@ func (self ProcessTrackerUpdater) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("process_tracker_updates", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "process_tracker_updates", args)()
 
 		if tracker == nil {
 			return
@@ -44,7 +45,7 @@ func (self ProcessTrackerUpdater) Call(
 		for _, p := range tracker.Processes(ctx, scope) {
 			update.Set(p.Id, p)
 		}
-		event := &ProcessEntry{
+		event := &UpdateProcessEntry{
 			UpdateType: "sync",
 			Data:       update,
 		}

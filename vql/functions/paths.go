@@ -42,7 +42,7 @@ func (self *DirnameFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("dirname", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "dirname", args)()
 
 	arg := &DirnameArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -62,9 +62,10 @@ func (self *DirnameFunction) Call(ctx context.Context,
 
 func (self DirnameFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "dirname",
-		Doc:     "Return the directory path.",
-		ArgType: type_map.AddType(scope, &DirnameArgs{}),
+		Name:     "dirname",
+		Doc:      "Return the directory path.",
+		ArgType:  type_map.AddType(scope, &DirnameArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -74,7 +75,7 @@ func (self *BasenameFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("basename", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "basename", args)()
 
 	arg := &DirnameArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -94,9 +95,10 @@ func (self *BasenameFunction) Call(ctx context.Context,
 
 func (self BasenameFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "basename",
-		Doc:     "Return the basename of the path.",
-		ArgType: type_map.AddType(scope, &DirnameArgs{}),
+		Name:     "basename",
+		Doc:      "Return the basename of the path.",
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		ArgType:  type_map.AddType(scope, &DirnameArgs{}),
 	}
 }
 
@@ -112,7 +114,7 @@ func (self *RelnameFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("relpath", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "relpath", args)()
 
 	arg := &RelnameFunctionArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -131,9 +133,10 @@ func (self *RelnameFunction) Call(ctx context.Context,
 
 func (self RelnameFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "relpath",
-		Doc:     "Return the relative path of .",
-		ArgType: type_map.AddType(scope, &RelnameFunctionArgs{}),
+		Name:     "relpath",
+		Doc:      "Return the relative path of .",
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		ArgType:  type_map.AddType(scope, &RelnameFunctionArgs{}),
 	}
 }
 
@@ -149,7 +152,7 @@ func (self *PathJoinFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("path_join", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "path_join", args)()
 
 	arg := &PathJoinArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -167,7 +170,7 @@ func (self *PathJoinFunction) Call(ctx context.Context,
 	for _, c := range arg.Components {
 		os_path, err = parsePath(ctx, scope, c, arg.Sep, arg.PathType)
 		if err != nil {
-			scope.Log("dirname: %v", err)
+			scope.Log("path_join: %v", err)
 			return false
 		}
 
@@ -177,7 +180,7 @@ func (self *PathJoinFunction) Call(ctx context.Context,
 	if os_path == nil {
 		os_path, err = parsePath(ctx, scope, "", arg.Sep, arg.PathType)
 		if err != nil {
-			scope.Log("dirname: %v", err)
+			scope.Log("path_join: %v", err)
 			return false
 		}
 	}
@@ -188,9 +191,10 @@ func (self *PathJoinFunction) Call(ctx context.Context,
 
 func (self PathJoinFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "path_join",
-		Doc:     "Build a path by joining all components.",
-		ArgType: type_map.AddType(scope, &PathJoinArgs{}),
+		Name:     "path_join",
+		Doc:      "Build a path by joining all components.",
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		ArgType:  type_map.AddType(scope, &PathJoinArgs{}),
 	}
 }
 
@@ -204,7 +208,7 @@ type PathSplitFunction struct{}
 func (self *PathSplitFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
-	defer vql_subsystem.RegisterMonitor("path_split", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "path_split", args)()
 
 	arg := &PathSplitArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -224,9 +228,10 @@ func (self *PathSplitFunction) Call(ctx context.Context,
 
 func (self PathSplitFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "path_split",
-		Doc:     "Split a path into components. Note this is more complex than just split() because it takes into account path escaping.",
-		ArgType: type_map.AddType(scope, &PathSplitArgs{}),
+		Name:     "path_split",
+		Doc:      "Split a path into components. Note this is more complex than just split() because it takes into account path escaping.",
+		ArgType:  type_map.AddType(scope, &PathSplitArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 

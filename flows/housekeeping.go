@@ -27,6 +27,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/services"
 	utils "www.velocidex.com/golang/velociraptor/utils"
 )
@@ -41,7 +42,9 @@ var (
 func CheckClientStatus(
 	ctx context.Context,
 	config_obj *config_proto.Config,
-	client_id string) error {
+	client_id string,
+	last_hunt_timestamp uint64,
+	last_event_table_version uint64) error {
 
 	client_manager, err := services.GetClientInfoManager(config_obj)
 	if err != nil {
@@ -55,6 +58,18 @@ func CheckClientStatus(
 		return nil
 	}
 
+	// If the client side versions are less advanced than what we
+	// think they should be, then check them anyway - it is just a bit
+	// slower but ensures we don't miss hunts if the stats record is
+	// not updated quickly enough.
+	if last_event_table_version < stats.LastEventTableVersion {
+		last_event_table_version = stats.LastEventTableVersion
+	}
+
+	if last_hunt_timestamp < stats.LastHuntTimestamp {
+		last_hunt_timestamp = stats.LastHuntTimestamp
+	}
+
 	// Check the client's event table for validity.
 	client_event_manager, err := services.ClientEventManager(config_obj)
 	if err != nil {
@@ -63,7 +78,7 @@ func CheckClientStatus(
 
 	if client_event_manager != nil &&
 		client_event_manager.CheckClientEventsVersion(
-			ctx, config_obj, client_id, stats.LastEventTableVersion) {
+			ctx, config_obj, client_id, last_event_table_version) {
 
 		update_message := client_event_manager.GetClientUpdateEventTableMessage(
 			ctx, config_obj, client_id)
@@ -74,12 +89,15 @@ func CheckClientStatus(
 
 		// Inform the client manager that this client will now receive
 		// the latest event table.
-		client_manager.UpdateStats(ctx, client_id, &services.Stats{
+		err := client_manager.UpdateStats(ctx, client_id, &services.Stats{
 			LastEventTableVersion: update_message.UpdateEventTable.Version,
 		})
+		if err != nil {
+			return err
+		}
 
 		clientEventUpdateCounter.Inc()
-		err := client_manager.QueueMessageForClient(
+		err = client_manager.QueueMessageForClient(
 			ctx, client_id, update_message,
 			services.NOTIFY_CLIENT, utils.BackgroundWriter)
 		if err != nil {
@@ -94,7 +112,7 @@ func CheckClientStatus(
 		return err
 	}
 
-	// If the client is already up to date we dont need to look
+	// If the client is already up to date we don't need to look
 	// further.
 	hunts_last_timestamp := dispatcher.GetLastTimestamp()
 	if stats.LastHuntTimestamp >= hunts_last_timestamp {
@@ -105,8 +123,11 @@ func CheckClientStatus(
 	// client to reduce the time under lock.
 	hunts := make([]*api_proto.Hunt, 0)
 	err = dispatcher.ApplyFuncOnHunts(ctx, services.OnlyRunningHunts,
+		services.GetHuntOptions{
+			Request: false,
+		},
 		func(hunt *api_proto.Hunt) error {
-			// Hunt is stopped we dont care about it.
+			// Hunt is stopped we don't care about it.
 			if hunt.State != api_proto.Hunt_RUNNING {
 				return nil
 			}
@@ -148,15 +169,16 @@ func CheckClientStatus(
 			ordereddict.NewDict().
 				Set("HuntId", hunt.HuntId).
 				Set("ClientId", client_id),
-			"System.Hunt.Participation")
+			artifacts.HUNT_PARTICIPATION.
+				WithSuperUser().
+				WithFrom(hunt.HuntId))
 
 		if hunt.StartTime > latest_timestamp {
 			latest_timestamp = hunt.StartTime
 		}
 	}
 
-	client_manager.UpdateStats(ctx, client_id, &services.Stats{
+	return client_manager.UpdateStats(ctx, client_id, &services.Stats{
 		LastHuntTimestamp: latest_timestamp,
 	})
-	return nil
 }

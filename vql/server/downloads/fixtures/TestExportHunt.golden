@@ -225,6 +225,7 @@
  ],
  "hunt_info.json": {
   "hunt_id": "H.123",
+  "version": "10000000010",
   "create_time": "10000000",
   "creator": "admin",
   "expires": "604810000000",
@@ -234,17 +235,20 @@
    "artifacts": [
     "Custom.TestArtifactUpload"
    ],
+   "specs": [
+    {
+     "artifact": "Custom.TestArtifactUpload"
+    }
+   ],
+   "max_upload_bytes": "1073741824",
    "compiled_collector_args": [
     {
      "query_id": "1",
      "total_queries": "1",
      "Query": [
       {
-       "VQL": "LET Custom_TestArtifactUpload_0_0 = SELECT * FROM info()"
-      },
-      {
        "Name": "Custom.TestArtifactUpload",
-       "VQL": "SELECT * FROM Custom_TestArtifactUpload_0_0"
+       "VQL": "SELECT * FROM info()"
       }
      ],
      "max_row": "1000"
@@ -254,6 +258,8 @@
   "stats": {
    "total_clients_scheduled": "1",
    "total_clients_with_results": "1",
+   "total_collected_rows": "1",
+   "total_finished_clients": "1",
    "available_downloads": {}
   },
   "artifacts": [

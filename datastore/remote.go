@@ -4,12 +4,8 @@ package datastore
 
 import (
 	"context"
-	"errors"
 	"sync"
-	"time"
 
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
@@ -19,66 +15,13 @@ import (
 	"www.velocidex.com/golang/velociraptor/grpc_client"
 	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/utils"
+	"www.velocidex.com/golang/velociraptor/vtesting"
 )
 
 var (
 	remote_mu             sync.Mutex
-	remote_datastopre_imp = NewRemoteDataStore(context.Background())
-	RPC_BACKOFF           = 10.0
-	RPC_RETRY             = 10
-	timeoutError          = errors.New("gRPC Timeout in Remote datastore")
+	remote_datastopre_imp *RemoteDataStore
 )
-
-func RPCTimeout(config_obj *config_proto.Config) time.Duration {
-	if config_obj.Datastore == nil ||
-		config_obj.Datastore.RemoteDatastoreRpcDeadline == 0 {
-		return time.Duration(100 * time.Second)
-	}
-	return time.Duration(config_obj.Datastore.RemoteDatastoreRpcDeadline) * time.Second
-}
-
-func Retry(ctx context.Context,
-	config_obj *config_proto.Config, cb func() error) error {
-	var err error
-
-	for i := 0; i < RPC_RETRY; i++ {
-		err = cb()
-		if err == nil {
-			return nil
-		}
-
-		// Figure out if the error is retryable - only some errors
-		// mean a retry is appropriate (see
-		// https://pkg.go.dev/google.golang.org/grpc/codes)
-		st, ok := status.FromError(err)
-		if !ok {
-			return err
-		}
-
-		switch st.Code() {
-
-		// These ones are retryable errors - sleep a bit and retry
-		// again.
-		case codes.DeadlineExceeded, codes.ResourceExhausted,
-			codes.Aborted, codes.Unavailable:
-			logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
-			logger.Error("While connecting to remote datastore: %v", err)
-			select {
-			case <-ctx.Done():
-				return timeoutError
-
-			case <-time.After(time.Duration(RPC_BACKOFF) * time.Second):
-			}
-
-		case codes.Internal, codes.Unknown:
-			return err
-
-		default:
-			return err
-		}
-	}
-	return err
-}
 
 type RemoteDataStore struct {
 	ctx context.Context
@@ -88,9 +31,15 @@ func (self *RemoteDataStore) GetSubject(
 	config_obj *config_proto.Config,
 	urn api.DSPathSpec,
 	message proto.Message) error {
-	return Retry(self.ctx, config_obj, func() error {
-		return self._GetSubject(config_obj, urn, message)
-	})
+
+	logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+	return utils.GrpcRetry(self.ctx, config_obj,
+		func(err error) {
+			maybeLog(config_obj, urn, "GetSubject", err)
+		},
+		func() error {
+			return self._GetSubject(config_obj, urn, message)
+		}, logger.Error)
 }
 
 func (self *RemoteDataStore) Healthy() error {
@@ -100,12 +49,12 @@ func (self *RemoteDataStore) Healthy() error {
 func (self *RemoteDataStore) _GetSubject(
 	config_obj *config_proto.Config,
 	urn api.DSPathSpec,
-	message proto.Message) error {
+	message proto.Message) (err error) {
 
 	defer Instrument("read", "RemoteDataStore", urn)()
 
 	ctx, cancel := utils.WithTimeoutCause(
-		context.Background(), RPCTimeout(config_obj), timeoutError)
+		self.ctx, utils.RPCTimeout(config_obj), utils.TimeoutError)
 	defer cancel()
 
 	// Make the call as the superuser
@@ -114,7 +63,12 @@ func (self *RemoteDataStore) _GetSubject(
 	if err != nil {
 		return err
 	}
-	defer closer()
+	defer func() {
+		err1 := closer()
+		if err1 != nil && err == nil {
+			err = err1
+		}
+	}()
 
 	result, err := conn.GetSubject(ctx, &api_proto.DataRequest{
 		OrgId: config_obj.OrgId,
@@ -125,7 +79,7 @@ func (self *RemoteDataStore) _GetSubject(
 		}})
 
 	if err != nil {
-		return err
+		return utils.StatusToError(err)
 	}
 
 	serialized_content := result.Data
@@ -171,22 +125,26 @@ func (self *RemoteDataStore) SetSubjectWithCompletion(
 		}
 	}()
 
-	return Retry(self.ctx, config_obj, func() error {
-		return self._SetSubjectWithCompletion(
-			config_obj, urn, message, completion)
-	})
+	logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+	return utils.GrpcRetry(self.ctx, config_obj,
+		func(err error) {
+			maybeLog(config_obj, urn, "GetSubject", err)
+		},
+		func() error {
+			return self._SetSubjectWithCompletion(
+				config_obj, urn, message, completion)
+		}, logger.Error)
 }
 
 func (self *RemoteDataStore) _SetSubjectWithCompletion(
 	config_obj *config_proto.Config,
 	urn api.DSPathSpec,
 	message proto.Message,
-	completion func()) error {
+	completion func()) (err error) {
 
 	defer Instrument("write", "RemoteDataStore", urn)()
 
 	var value []byte
-	var err error
 
 	if urn.Type() == api.PATH_TYPE_DATASTORE_JSON {
 		value, err = protojson.Marshal(message)
@@ -202,7 +160,7 @@ func (self *RemoteDataStore) _SetSubjectWithCompletion(
 	}
 
 	ctx, cancel := utils.WithTimeoutCause(
-		context.Background(), RPCTimeout(config_obj), timeoutError)
+		self.ctx, utils.RPCTimeout(config_obj), utils.TimeoutError)
 	defer cancel()
 
 	// Make the call as the superuser
@@ -211,37 +169,91 @@ func (self *RemoteDataStore) _SetSubjectWithCompletion(
 	if err != nil {
 		return err
 	}
-	defer closer()
+	defer func() {
+		err1 := closer()
+		if err1 != nil && err == nil {
+			err = err1
+		}
+	}()
 
+	// Convert all calls to synchronous because it is safer.
 	_, err = conn.SetSubject(ctx, &api_proto.DataRequest{
 		OrgId: config_obj.OrgId,
 		Data:  value,
-		Sync:  completion != nil,
+		Sync:  true,
 		Pathspec: &api_proto.DSPathSpec{
 			Components: urn.Components(),
 			PathType:   int64(urn.Type()),
 			Tag:        urn.Tag(),
 		}})
 
-	return err
+	return utils.StatusToError(err)
+}
+
+func (self *RemoteDataStore) Stat(config_obj *config_proto.Config,
+	urn api.DSPathSpec) (api.FileInfo, error) {
+	defer Instrument("read", "RemoteDataStore", urn)()
+
+	ctx, cancel := utils.WithTimeoutCause(
+		self.ctx, utils.RPCTimeout(config_obj), utils.TimeoutError)
+	defer cancel()
+
+	// Make the call as the superuser
+	conn, closer, err := grpc_client.Factory.GetAPIClient(ctx,
+		grpc_client.SuperUser, config_obj)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		err1 := closer()
+		if err1 != nil && err == nil {
+			err = err1
+		}
+	}()
+
+	result, err := conn.GetSubject(ctx, &api_proto.DataRequest{
+		OrgId: config_obj.OrgId,
+		Pathspec: &api_proto.DSPathSpec{
+			Components: urn.Components(),
+			PathType:   int64(urn.Type()),
+			Tag:        urn.Tag(),
+		}})
+
+	if err != nil {
+		return nil, utils.StatusToError(err)
+	}
+
+	return &vtesting.MockFileInfo{
+		Name_:     urn.Base(),
+		PathSpec_: urn.AsFilestorePath(),
+		FullPath_: urn.String(),
+		Mode_:     0664,
+		Size_:     int64(len(result.Data)),
+	}, nil
+
 }
 
 func (self *RemoteDataStore) DeleteSubjectWithCompletion(
 	config_obj *config_proto.Config,
 	urn api.DSPathSpec, completion func()) error {
-	return Retry(self.ctx, config_obj, func() error {
-		return self._DeleteSubjectWithCompletion(config_obj, urn, completion)
-	})
+	logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+	return utils.GrpcRetry(self.ctx, config_obj,
+		func(err error) {
+			maybeLog(config_obj, urn, "DeleteSubjectWithCompletion", err)
+		},
+		func() error {
+			return self._DeleteSubjectWithCompletion(config_obj, urn, completion)
+		}, logger.Error)
 }
 
 func (self *RemoteDataStore) _DeleteSubjectWithCompletion(
 	config_obj *config_proto.Config,
-	urn api.DSPathSpec, completion func()) error {
+	urn api.DSPathSpec, completion func()) (err error) {
 
 	defer Instrument("delete", "RemoteDataStore", urn)()
 
 	ctx, cancel := utils.WithTimeoutCause(
-		context.Background(), RPCTimeout(config_obj), timeoutError)
+		self.ctx, utils.RPCTimeout(config_obj), utils.TimeoutError)
 	defer cancel()
 
 	conn, closer, err := grpc_client.Factory.GetAPIClient(
@@ -249,7 +261,12 @@ func (self *RemoteDataStore) _DeleteSubjectWithCompletion(
 	if err != nil {
 		return err
 	}
-	defer closer()
+	defer func() {
+		err1 := closer()
+		if err1 != nil && err == nil {
+			err = err1
+		}
+	}()
 
 	_, err = conn.DeleteSubject(ctx, &api_proto.DataRequest{
 		OrgId: config_obj.OrgId,
@@ -260,29 +277,35 @@ func (self *RemoteDataStore) _DeleteSubjectWithCompletion(
 			Tag:        urn.Tag(),
 		}})
 
-	if completion != nil {
+	if completion != nil &&
+		!utils.CompareFuncs(completion, utils.SyncCompleter) {
 		completion()
 	}
 
-	return err
+	return utils.StatusToError(err)
 }
 
 func (self *RemoteDataStore) DeleteSubject(
 	config_obj *config_proto.Config,
 	urn api.DSPathSpec) error {
-	return Retry(self.ctx, config_obj, func() error {
-		return self._DeleteSubject(config_obj, urn)
-	})
+	logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+	return utils.GrpcRetry(self.ctx, config_obj,
+		func(err error) {
+			maybeLog(config_obj, urn, "DeleteSubject", err)
+		},
+		func() error {
+			return self._DeleteSubject(config_obj, urn)
+		}, logger.Error)
 }
 
 func (self *RemoteDataStore) _DeleteSubject(
 	config_obj *config_proto.Config,
-	urn api.DSPathSpec) error {
+	urn api.DSPathSpec) (err error) {
 
 	defer Instrument("delete", "RemoteDataStore", urn)()
 
 	ctx, cancel := utils.WithTimeoutCause(
-		context.Background(), RPCTimeout(config_obj), timeoutError)
+		self.ctx, utils.RPCTimeout(config_obj), utils.TimeoutError)
 	defer cancel()
 
 	conn, closer, err := grpc_client.Factory.GetAPIClient(
@@ -290,7 +313,12 @@ func (self *RemoteDataStore) _DeleteSubject(
 	if err != nil {
 		return err
 	}
-	defer closer()
+	defer func() {
+		err1 := closer()
+		if err1 != nil && err == nil {
+			err = err1
+		}
+	}()
 
 	_, err = conn.DeleteSubject(ctx, &api_proto.DataRequest{
 		OrgId: config_obj.OrgId,
@@ -300,7 +328,7 @@ func (self *RemoteDataStore) _DeleteSubject(
 			Tag:        urn.Tag(),
 		}})
 
-	return err
+	return utils.StatusToError(err)
 }
 
 func (self *RemoteDataStore) ListChildren(
@@ -310,10 +338,15 @@ func (self *RemoteDataStore) ListChildren(
 	var result []api.DSPathSpec
 	var err error
 
-	err = Retry(self.ctx, config_obj, func() error {
-		result, err = self._ListChildren(config_obj, urn)
-		return err
-	})
+	logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+	err = utils.GrpcRetry(self.ctx, config_obj,
+		func(err error) {
+			maybeLog(config_obj, urn, "ListChildren", err)
+		},
+		func() error {
+			result, err = self._ListChildren(config_obj, urn)
+			return err
+		}, logger.Error)
 
 	return result, err
 }
@@ -321,12 +354,12 @@ func (self *RemoteDataStore) ListChildren(
 // Lists all the children of a URN.
 func (self *RemoteDataStore) _ListChildren(
 	config_obj *config_proto.Config,
-	urn api.DSPathSpec) ([]api.DSPathSpec, error) {
+	urn api.DSPathSpec) (res []api.DSPathSpec, err error) {
 
 	defer Instrument("list", "RemoteDataStore", urn)()
 
 	ctx, cancel := utils.WithTimeoutCause(
-		context.Background(), RPCTimeout(config_obj), timeoutError)
+		self.ctx, utils.RPCTimeout(config_obj), utils.TimeoutError)
 	defer cancel()
 
 	conn, closer, err := grpc_client.Factory.GetAPIClient(
@@ -334,7 +367,12 @@ func (self *RemoteDataStore) _ListChildren(
 	if err != nil {
 		return nil, err
 	}
-	defer closer()
+	defer func() {
+		err1 := closer()
+		if err1 != nil && err == nil {
+			err = err1
+		}
+	}()
 
 	result, err := conn.ListChildren(ctx, &api_proto.DataRequest{
 		OrgId: config_obj.OrgId,
@@ -345,7 +383,7 @@ func (self *RemoteDataStore) _ListChildren(
 		}})
 
 	if err != nil {
-		return nil, err
+		return nil, utils.StatusToError(err)
 	}
 
 	children := make([]api.DSPathSpec, 0, len(result.Children))
@@ -379,19 +417,29 @@ func StartDatastore(
 	implementation, err := GetImplementationName(config_obj)
 	if err != nil {
 		// Invalid datastore configuration is not an issue here - it
-		// just means we dont want to use the remote datastore.
+		// just means we don't want to use the remote datastore.
 		return nil
 	}
 
-	if implementation == "RemoteFileDataStore" {
+	switch implementation {
+	// These datastores require starting the remote connection.
+	case "RemoteFileDataStore", "MemcacheFileDataStore", "RemoteRPCFileStore":
 		logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
 		logger.Info("<green>Starting</> remote datastore service")
 		remote_mu.Lock()
 		remote_datastopre_imp = NewRemoteDataStore(ctx)
 		g_impl = nil
 		remote_mu.Unlock()
-	} else if implementation == "FileBaseDataStore" {
+
+	case "FileBaseDataStore":
 		return startFullDiskChecker(ctx, wg, config_obj)
 	}
 	return nil
+}
+
+func maybeLog(config_obj *config_proto.Config, urn api.DSPathSpec, op string, err error) {
+	if !utils.IsNotFound(err) {
+		logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+		logger.Error("RemoteDataStore: %s %s: %v", op, urn.String(), err)
+	}
 }

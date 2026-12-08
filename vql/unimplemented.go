@@ -5,7 +5,6 @@ import (
 	"runtime"
 
 	"github.com/Velocidex/ordereddict"
-	"gopkg.in/yaml.v2"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	"www.velocidex.com/golang/velociraptor/artifacts/assets"
 	"www.velocidex.com/golang/velociraptor/utils"
@@ -50,6 +49,35 @@ func (self *UnimplementedFunction) Info(scope vfilter.Scope, type_map *vfilter.T
 	}
 }
 
+type RejectedFunction struct {
+	UnimplementedFunction
+}
+
+func (self *RejectedFunction) Copy() types.FunctionInterface {
+	return &RejectedFunction{
+		UnimplementedFunction{
+			Name:      self.Name,
+			Platforms: self.Platforms,
+		}}
+}
+
+func (self *RejectedFunction) Call(ctx context.Context,
+	scope vfilter.Scope,
+	args *ordereddict.Dict) vfilter.Any {
+
+	DeduplicatedLog(scope, self.Name,
+		"ERROR:VQL Function %v() has been blocked in the configuration. Please update the configuration file to allow it.",
+		self.Name)
+
+	return vfilter.Null{}
+}
+
+func NewRejectedFunction(name string) *RejectedFunction {
+	return &RejectedFunction{UnimplementedFunction{
+		Name: name,
+	}}
+}
+
 type UnimplementedPlugin struct {
 	Name      string
 	Platforms []string
@@ -79,6 +107,31 @@ func (self *UnimplementedPlugin) Info(scope vfilter.Scope, type_map *vfilter.Typ
 		// exist. Version 0 is the default version for new plugins.
 		Version: -1,
 	}
+}
+
+type RejectedPlugin struct {
+	UnimplementedPlugin
+}
+
+func (self *RejectedPlugin) Call(ctx context.Context,
+	scope vfilter.Scope,
+	args *ordereddict.Dict) <-chan vfilter.Row {
+
+	output_chan := make(chan vfilter.Row)
+
+	DeduplicatedLog(scope, self.Name,
+		"ERROR:VQL Plugin %v() has been blocked in the configuration. Please update the configuration file to allow it.",
+		self.Name)
+
+	close(output_chan)
+
+	return output_chan
+}
+
+func NewRejectedPlugin(name string) *RejectedPlugin {
+	return &RejectedPlugin{UnimplementedPlugin{
+		Name: name,
+	}}
 }
 
 func _GetMyPlatform() string {
@@ -126,7 +179,7 @@ func InstallUnimplemented(scope vfilter.Scope) {
 		}
 
 		result := []*api_proto.Completion{}
-		err = yaml.Unmarshal(data, &result)
+		err = utils.YamlUnmarshalStrict(data, &result)
 		if err != nil {
 			scope.Log("InstallUnimplemented: %v", err)
 			return

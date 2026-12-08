@@ -7,7 +7,9 @@ import (
 	"github.com/sirupsen/logrus"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/logging"
+	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/services"
+	"www.velocidex.com/golang/velociraptor/utils"
 )
 
 type AuditManager struct{}
@@ -24,7 +26,12 @@ func (self *AuditManager) LogAudit(
 		Set("details", details)
 
 	logger := logging.GetLogger(config_obj, &logging.Audit)
-	logger.WithFields(logrus.Fields(*record.ToDict())).Info(operation)
+	logger.WithFields(logrus.Fields(record.ToMap())).Info(operation)
+
+	// Only forward the event if running on the server.
+	if utils.RunningOnClient(config_obj) {
+		return nil
+	}
 
 	journal, err := services.GetJournal(config_obj)
 	if err != nil {
@@ -32,8 +39,9 @@ func (self *AuditManager) LogAudit(
 	}
 
 	// If an event is important enough to be audit logged we need to
-	// make sure to write it syncronously.
+	// make sure to write it synchronously.
 	return journal.PushRowsToArtifact(
 		ctx, config_obj, []*ordereddict.Dict{record},
-		"Server.Audit.Logs", "server", "")
+		artifacts.AUDIT_LOGS.
+			WithSuperUser().WithFrom(principal))
 }

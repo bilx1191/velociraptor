@@ -21,7 +21,7 @@ func (self *UnhexFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("unhex", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "unhex", args)()
 
 	arg := &UnhexFunctionArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -38,9 +38,10 @@ func (self *UnhexFunction) Call(ctx context.Context,
 
 func (self UnhexFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "unhex",
-		Doc:     "Apply hex decoding to the string.",
-		ArgType: type_map.AddType(scope, &UnhexFunctionArgs{}),
+		Name:     "unhex",
+		Doc:      "Apply hex decoding to the string.",
+		ArgType:  type_map.AddType(scope, &UnhexFunctionArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 

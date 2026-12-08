@@ -239,8 +239,6 @@ func (self *RawRegValueInfo) Data() *ordereddict.Dict {
 
 type RawValueBuffer struct {
 	*bytes.Reader
-
-	info *RawRegValueInfo
 }
 
 type rawHiveCache struct {
@@ -270,6 +268,12 @@ type RawRegFileSystemAccessor struct {
 	root  *accessors.OSPath
 
 	cache *RawRegFileSystemAccessorCache
+}
+
+// Registry filesystems are usually case insensitive.
+func (self RawRegFileSystemAccessor) GetCanonicalFilename(
+	path *accessors.OSPath) string {
+	return strings.ToLower(path.String())
 }
 
 func getRegHiveCache(scope vfilter.Scope) *rawHiveCache {
@@ -343,6 +347,14 @@ func getRegHive(scope vfilter.Scope,
 
 const RawRegFileSystemTag = "_RawReg"
 
+func (self RawRegFileSystemAccessor) Describe() *accessors.AccessorDescriptor {
+	return &accessors.AccessorDescriptor{
+		Name:        "raw_reg",
+		Description: `Access keys and values by parsing the raw registry hive. Path is a pathspec having delegate opening the raw registry hive.`,
+		CallSite:    accessors.NewCallSite(),
+	}
+}
+
 func (self *RawRegFileSystemAccessor) New(scope vfilter.Scope) (
 	accessors.FileSystemAccessor, error) {
 
@@ -353,7 +365,7 @@ func (self *RawRegFileSystemAccessor) New(scope vfilter.Scope) (
 	}, nil
 }
 
-// Raw Registry paths a just just generic paths:
+// Raw Registry paths are just generic paths:
 // 1. Separator can be / or \ when specified.
 // 2. Path are always serialized with /
 // 3. No required hive at first element.
@@ -406,11 +418,14 @@ func (self *RawRegFileSystemAccessor) _readDirWithOSPath(
 
 	// Cache the result of this function
 	defer func() {
-		self.cache.readdir_lru.Set(cache_key, &readDirLRUItem{
+		err1 := self.cache.readdir_lru.Set(cache_key, &readDirLRUItem{
 			children: result,
 			err:      err,
 			key:      key,
 		})
+		if err1 != nil && err == nil {
+			err = err1
+		}
 	}()
 
 	// Listing the top level of the hive.
@@ -572,19 +587,17 @@ func (self *RawRegFileSystemAccessor) multiLstat(
 	name := full_path.Basename()
 	container := full_path.Dirname()
 
-	// If the full_path refers to the default value of the key, return
-	// it.
-	if name == "@" {
-		name = ""
-	}
-
 	children, err := self.ReadDirWithOSPath(container)
 	if err != nil {
 		return nil, err
 	}
 
 	for _, child := range children {
-		if strings.EqualFold(child.Name(), name) {
+		child_name := child.Name()
+
+		// Fetch default value as either @ or ""
+		if strings.EqualFold(child_name, name) ||
+			(name == "@" && child_name == "") {
 			res = append(res, child)
 		}
 	}
@@ -597,10 +610,9 @@ func (self *RawRegFileSystemAccessor) multiLstat(
 }
 
 func init() {
-	accessors.Register("raw_reg", &RawRegFileSystemAccessor{
+	accessors.Register(&RawRegFileSystemAccessor{
 		root: accessors.MustNewGenericOSPathWithBackslashSeparator(""),
-	},
-		`Access keys and values by parsing the raw registry hive. Path is a pathspec having delegate opening the raw registry hive.`)
+	})
 
 	json.RegisterCustomEncoder(&RawRegKeyInfo{}, accessors.MarshalGlobFileInfo)
 	json.RegisterCustomEncoder(&RawRegValueInfo{}, accessors.MarshalGlobFileInfo)

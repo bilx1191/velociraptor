@@ -11,7 +11,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/services"
 )
 
-// Listenning queue: Server.Internal.HuntUpdate
+// Listening queue: Server.Internal.HuntUpdate
 // Fields:
 //   - Hunt - the new version of the hunt. Use this to update local storage.
 //   - TriggerParticipation: If set we trigger participation to all
@@ -21,9 +21,7 @@ func (self *HuntDispatcher) ProcessUpdate(
 	config_obj *config_proto.Config,
 	row *ordereddict.Dict) error {
 
-	if !self.I_am_master {
-		json.Dump(row)
-	}
+	self.Debug("ProcessUpdate %v", row)
 
 	hunt_any, pres := row.Get("Hunt")
 	if !pres {
@@ -49,11 +47,16 @@ func (self *HuntDispatcher) ProcessUpdate(
 	// our currently connected clients.
 	_, pres = row.Get("TriggerParticipation")
 	if pres {
-		self.participateAllConnectedClients(ctx, config_obj, hunt_obj.HuntId)
+		err := self.participateAllConnectedClients(
+			ctx, config_obj, hunt_obj.HuntId)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Only update the version if it is ahead.
 	action := self.Store.ModifyHuntObject(ctx, hunt_obj.HuntId,
+		services.GetHuntOptions{Request: false},
 		func(existing_hunt *HuntRecord) services.HuntModificationAction {
 			if existing_hunt.Version < hunt_obj.Version {
 				existing_hunt.Hunt = hunt_obj

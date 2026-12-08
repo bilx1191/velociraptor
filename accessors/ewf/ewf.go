@@ -4,7 +4,6 @@ package ewf
 import (
 	"errors"
 	"io"
-	"os"
 
 	"github.com/Velocidex/go-ewf/parser"
 	"www.velocidex.com/golang/velociraptor/accessors"
@@ -41,7 +40,7 @@ func (self *EWFReader) Close() error {
 
 func (self *EWFReader) Read(buff []byte) (int, error) {
 	n, err := self.ewf.ReadAt(buff, self.offset)
-	if err != nil {
+	if err != nil && !errors.Is(err, io.EOF) {
 		return 0, err
 	}
 
@@ -54,9 +53,11 @@ func (self *EWFReader) Read(buff []byte) (int, error) {
 }
 
 func (self *EWFReader) Seek(offset int64, whence int) (int64, error) {
-	if whence == os.SEEK_SET {
+	switch whence {
+	case io.SeekStart:
 		self.offset = offset
-	} else if whence == os.SEEK_CUR {
+
+	case io.SeekCurrent:
 		self.offset += offset
 	}
 	return self.offset, nil
@@ -78,7 +79,10 @@ func GetEWFImage(full_path *accessors.OSPath, scope vfilter.Scope) (
 		pathspec.DelegatePath = pathspec.Path
 		pathspec.DelegateAccessor = "auto"
 		pathspec.Path = "/"
-		full_path.SetPathSpec(pathspec)
+		err := full_path.SetPathSpec(pathspec)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	accessor, err := accessors.GetAccessor(pathspec.DelegateAccessor, scope)
@@ -91,7 +95,11 @@ func GetEWFImage(full_path *accessors.OSPath, scope vfilter.Scope) (
 }
 
 func init() {
-	accessors.Register("ewf", zip.NewGzipFileSystemAccessor(
-		accessors.MustNewLinuxOSPath(""), GetEWFImage),
-		`Allow reading an EWF file.`)
+	accessors.Register(accessors.DescribeAccessor(
+		zip.NewGzipFileSystemAccessor(
+			accessors.MustNewLinuxOSPath(""), GetEWFImage),
+		accessors.AccessorDescriptor{
+			Name:        "ewf",
+			Description: `Allow reading an EWF file.`,
+		}))
 }

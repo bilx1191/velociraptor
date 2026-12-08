@@ -6,6 +6,7 @@ import (
 
 	"github.com/Velocidex/ordereddict"
 	"github.com/Velocidex/sigma-go"
+	"www.velocidex.com/golang/velociraptor/acls"
 	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
@@ -34,9 +35,15 @@ func (self SigmaPlugin) Call(
 	args *ordereddict.Dict) <-chan vfilter.Row {
 	output_chan := make(chan vfilter.Row)
 
+	// This plugin can invoke any subqueries and evaluate lambda
+	// functions. Therefore it may require arbitrary permissions.
+	vql_subsystem.ImplyPermissions(acls.MACHINE_STATE, acls.SERVER_ADMIN,
+		acls.EXECVE, acls.FILESYSTEM_READ, acls.FILESYSTEM_WRITE)
+
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("sigma", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "sigma", args)()
+		defer utils.RecoverVQL(scope)
 
 		arg := &SigmaPluginArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -118,6 +125,15 @@ func (self SigmaPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vf
 		Name:    "sigma",
 		Doc:     "Evaluate sigma rules.",
 		ArgType: type_map.AddType(scope, &SigmaPluginArgs{}),
+		// Sigma rules may contain lambda functions which can do
+		// pretty much anything.
+		Metadata: vql_subsystem.VQLMetadata().Permissions(
+			acls.MACHINE_STATE,
+			acls.SERVER_ADMIN,
+			acls.EXECVE,
+			acls.FILESYSTEM_READ,
+			acls.FILESYSTEM_WRITE,
+		).Build(),
 	}
 }
 

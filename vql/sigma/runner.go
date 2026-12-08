@@ -43,7 +43,7 @@ func (self *SigmaExecutionContext) ChargeTime(ns int64) {
 // in serial while non-correlations run in parallel
 func (self *SigmaExecutionContext) balance() {
 	for _, r := range self.rules {
-		if r.Correlator == nil {
+		if len(r.Correlators) == 0 {
 			self.non_correlations = append(self.non_correlations, r)
 		} else {
 			self.correlations = append(self.correlations, r)
@@ -82,8 +82,8 @@ func (self *SigmaExecutionContext) Start(
 
 		row_dict := toDict(subscope, row)
 
-		// Evalute the row with all relevant
-		// rules. Correlations are evaluted inline because
+		// Evaluate the row with all relevant
+		// rules. Correlations are evaluated inline because
 		// they need to be ordered.
 		if len(self.correlations) > 0 {
 			pool.RunInline(self, ctx, subscope,
@@ -215,19 +215,20 @@ func NewSigmaContext(
 	// protect it. This is O(1) but lock free. Using map copies uses
 	// up significant amount of memory for local map copies.
 	if fieldmappings != nil {
-		for _, k := range fieldmappings.Keys() {
-			v, _ := fieldmappings.Get(k)
-			v_str, ok := v.(string)
+		for _, i := range fieldmappings.Items() {
+			v_str, ok := i.Value.(string)
 			if !ok {
-				return nil, fmt.Errorf("fieldmapping for %s should be string, got(%T)", k, v)
+				return nil, fmt.Errorf("fieldmapping for %s should be string, got(%T)",
+					i.Key, i.Value)
 			}
 
 			// Compile it.
 			lambda, err := vfilter.ParseLambda(v_str)
 			if err != nil {
-				return nil, fmt.Errorf("fieldmapping for %s is not a valid VQL Lambda: %v", k, err)
+				return nil, fmt.Errorf("fieldmapping for %s is not a valid VQL Lambda: %v",
+					i.Key, err)
 			}
-			self.fieldmappings.Set(k, lambda)
+			self.fieldmappings.Set(i.Key, lambda)
 		}
 	}
 
@@ -299,7 +300,7 @@ func NewSigmaContext(
 					continue
 				}
 
-				rule.Correlator = c
+				rule.Correlators = append(rule.Correlators, c)
 			}
 		}
 	}

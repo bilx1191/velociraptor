@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/alexmullins/zip"
 	"github.com/dustin/go-humanize"
@@ -42,6 +41,13 @@ var (
 	DEFAULT_COMPRESSION int64         = 5
 
 	ZipRootPath = accessors.MustNewZipFilePath("/")
+
+	pool = sync.Pool{
+		New: func() interface{} {
+			buffer := make([]byte, 1024*1024)
+			return &buffer
+		},
+	}
 )
 
 type ContainerFormat int
@@ -67,7 +73,7 @@ func GetContainerFormat(format string) (ContainerFormat, error) {
 	default:
 	}
 	return 0, fmt.Errorf(
-		"Unknown format parameter %v either 'json', 'jsonl', 'cvs' or 'csv_only'.",
+		"Unknown format parameter %v either 'json', 'jsonl', 'csv' or 'csv_only'.",
 		format)
 }
 
@@ -227,7 +233,7 @@ func (self *Container) StoreArtifact(
 
 	artifact_name := query.Name
 
-	// Dont store un-named queries but run them anyway.
+	// Don't store un-named queries but run them anyway.
 	if artifact_name == "" {
 		query_log := actions.QueryLog.AddQuery(query.VQL)
 		defer query_log.Close()
@@ -334,34 +340,6 @@ func (self *Container) WriteJSON(name string, data interface{}) error {
 	return err
 }
 
-func formatFilename(filename *accessors.OSPath, accessor string) string {
-	result := filename.String()
-
-	// These paths can be very large so we elide them.
-	switch accessor {
-	case "data":
-		elided_result := "data:"
-		for _, r := range result {
-			if unicode.IsPrint(r) {
-				elided_result += string(r)
-			}
-			if len(elided_result) > 50 {
-				elided_result += " ..."
-				break
-			}
-		}
-
-		return elided_result
-
-	case "sparse":
-		if len(result) > 50 {
-			result = result[:50] + "..."
-		}
-	}
-
-	return result
-}
-
 // Upload the file into the zip file.  We treat the zip file as our
 // filestore here - this means that file paths will be very
 // conservatively escaped to ensure maximum compatibility with zip
@@ -379,19 +357,7 @@ func (self *Container) Upload(
 	ctime time.Time,
 	btime time.Time,
 	mode os.FileMode,
-	reader io.Reader) (*uploads.UploadResponse, error) {
-
-	result := &uploads.UploadResponse{
-		Path: formatFilename(filename, accessor),
-		Size: uint64(expected_size),
-	}
-
-	// Avoid sending huge strings inside the JSON
-	if accessor == "data" {
-		result.Path = "data"
-	} else if accessor == "" {
-		accessor = "auto"
-	}
+	reader io.ReadSeeker) (res *uploads.UploadResponse, res_err error) {
 
 	// The filename to store the file inside the zip - due to escaping
 	// issues this may not be exactly the same as the file name we
@@ -400,10 +366,23 @@ func (self *Container) Upload(
 		store_as_name = filename
 	}
 
-	cached, pres, closer := uploads.DeduplicateUploads(scope, store_as_name)
-	defer closer()
-	if pres {
-		return cached, nil
+	result, closer := uploads.DeduplicateUploads(
+		accessor, scope, store_as_name)
+	defer closer(result)
+	if result != nil {
+		return result, nil
+	}
+
+	result = &uploads.UploadResponse{
+		Path: files.ElideFilename(filename, accessor),
+		Size: uint64(expected_size),
+	}
+
+	// Avoid sending huge strings inside the JSON
+	if accessor == "data" {
+		result.Path = "data"
+	} else if accessor == "" {
+		accessor = "auto"
 	}
 
 	store_path, err := accessors.NewZipFilePath("uploads")
@@ -425,7 +404,7 @@ func (self *Container) Upload(
 	}
 
 	scope.Log("Collecting file %s into %s (%v bytes)",
-		formatFilename(filename, accessor), result.StoredName, expected_size)
+		files.ElideFilename(filename, accessor), result.StoredName, expected_size)
 
 	// Try to collect sparse files if possible
 	err = self.maybeCollectSparseFile(ctx, scope, reader, result, mtime)
@@ -433,8 +412,7 @@ func (self *Container) Upload(
 		self.mu.Lock()
 		self.uploads = append(self.uploads, result)
 		self.mu.Unlock()
-
-		uploads.CacheUploadResult(scope, store_as_name, result)
+		closer(result)
 		return result, nil
 	}
 
@@ -442,7 +420,10 @@ func (self *Container) Upload(
 	if err != nil {
 		return nil, err
 	}
-	defer writer.Close()
+
+	defer func() {
+		res_err = writer.Close()
+	}()
 
 	files.Add(result.StoredName)
 	defer files.Remove(result.StoredName)
@@ -461,10 +442,14 @@ func (self *Container) Upload(
 		time.Duration(10*time.Second))
 	defer cancel()
 
-	count, err := utils.Copy(ctx, tee_writer, reader)
+	buff := pool.Get().(*[]byte)
+	defer pool.Put(buff)
+
+	count, err := utils.CopyWithBuffer(ctx, tee_writer, reader, *buff)
 	if err != nil {
 		result.StoredSize = uint64(count)
 		result.Error = err.Error()
+		closer(result)
 		return result, err
 	}
 
@@ -480,7 +465,7 @@ func (self *Container) Upload(
 	self.stats.TotalUploadedBytes += result.Size
 	self.stats_mu.Unlock()
 
-	uploads.CacheUploadResult(scope, store_as_name, result)
+	closer(result)
 	return result, nil
 }
 
@@ -559,7 +544,7 @@ func (self *Container) maybeCollectSparseFile(
 		// example. However we still need to maintain alignment here
 		// so we pad with zeros.
 		if int64(n) < rng.Length {
-			scope.Log("Unable to fully copy range %v in %v - padding %v bytes",
+			scope.Log("Unable to fully copy range %#v in %v - padding %v bytes",
 				rng, result.StoredName, rng.Length-int64(n))
 			_, _ = utils.CopyN(
 				ctx, run_writer, utils.ZeroReader{}, rng.Length-int64(n))
@@ -722,7 +707,7 @@ func NewContainer(
 	files.Add(path)
 
 	res, err := NewContainerFromWriter(path, config_obj,
-		fd, password, level, metadata)
+		NewBufferedCloser(fd), password, level, metadata)
 	if err != nil {
 		return nil, err
 	}
@@ -765,12 +750,15 @@ func NewContainerFromWriter(
 	if password != "" {
 		files.Add(name + "-delegate")
 		result.delegate_zip = zip.NewWriter(result.writer)
-		if metadata != nil && len(metadata) != 0 {
+		if len(metadata) != 0 {
 			fh, err := result.delegate_zip.Create("metadata.json")
 			if err != nil {
 				return nil, err
 			}
-			fh.Write(json.MustMarshalIndent(metadata))
+			_, err = fh.Write(json.MustMarshalIndent(metadata))
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		// We are writing a zip file into here - no need to
@@ -794,13 +782,17 @@ func NewContainerFromWriter(
 			zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
 				return flate.NewWriter(out, int(level))
 			})
-		if metadata != nil && len(metadata) != 0 {
+		if len(metadata) != 0 {
 			fh, err := result.zip.Create("metadata.json")
 			if err != nil {
 				return nil, err
 			}
-			fh.Write(json.MustMarshalIndent(metadata))
-			fh.Close()
+			defer fh.Close()
+
+			_, err = fh.Write(json.MustMarshalIndent(metadata))
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 

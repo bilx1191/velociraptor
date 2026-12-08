@@ -18,7 +18,6 @@ import (
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/json"
-	vjson "www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/paths"
 	"www.velocidex.com/golang/velociraptor/result_sets"
 	timelines_proto "www.velocidex.com/golang/velociraptor/timelines/proto"
@@ -68,7 +67,7 @@ func (self *TimelineWriter) Write(
 	self.last_time = timestamp
 	self.mu.Unlock()
 
-	serialized, err := vjson.MarshalWithOptions(row, self.opts)
+	serialized, err := json.MarshalWithOptions(row, self.opts)
 	if err != nil {
 		return err
 	}
@@ -127,8 +126,8 @@ func (self *TimelineWriter) WriteBuffer(
 }
 
 func (self *TimelineWriter) Truncate() {
-	self.fd.Truncate()
-	self.index_fd.Truncate()
+	_ = self.fd.Truncate()
+	_ = self.index_fd.Truncate()
 }
 
 func (self *TimelineWriter) Close() {
@@ -146,7 +145,8 @@ func NewTimelineWriter(
 	result := &TimelineWriter{}
 
 	// Call the completer when both index and file are done.
-	completer := utils.NewCompleter(completion)
+	completer, closer := utils.NewCompleter(completion)
+	defer closer()
 
 	file_store_factory := file_store.GetFileStore(config_obj)
 
@@ -164,8 +164,8 @@ func NewTimelineWriter(
 	}
 
 	if truncate {
-		fd.Truncate()
-		index_fd.Truncate()
+		_ = fd.Truncate()
+		_ = index_fd.Truncate()
 	}
 
 	result.fd = fd

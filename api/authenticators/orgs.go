@@ -45,7 +45,7 @@ func GetOrgIdFromRequest(r *http.Request) string {
 // Checks to make sure the user has access to the org they
 // requested. If they do not have access to the org they requested we
 // switch them to any org in which they have at least read
-// access. This behaviour ensures that when a user's access is removed
+// access. This behavior ensures that when a user's access is removed
 // from an org the GUI immediately switches to the next available org.
 func CheckOrgAccess(
 	config_obj *config_proto.Config,
@@ -63,7 +63,8 @@ func CheckOrgAccess(
 	// otherwise we need to give the user a more specific error that
 	// they are not authorized for this org.
 	if !utils.IsRootOrg(org_id) &&
-		!errors.Is(err, services.OrgNotFoundError) {
+		!errors.Is(err, services.OrgNotFoundError) &&
+		!errors.Is(err, utils.NoAccessToOrgError) {
 		return err
 	}
 
@@ -83,10 +84,8 @@ func CheckOrgAccess(
 		r.Header.Set("Grpc-Metadata-Orgid", user_options.Org)
 
 		// Log them into their org
-		user_options.Org = user_options.Org
-		user_manager.SetUserOptions(ctx, user_record.Name,
+		return user_manager.SetUserOptions(ctx, user_record.Name,
 			user_record.Name, user_options)
-		return nil
 	}
 
 	// Redirect the user to the first org they have access to
@@ -97,9 +96,8 @@ func CheckOrgAccess(
 
 			// Log them into their org
 			user_options.Org = org.Id
-			user_manager.SetUserOptions(ctx, user_record.Name,
+			return user_manager.SetUserOptions(ctx, user_record.Name,
 				user_record.Name, user_options)
-			return nil
 		}
 	}
 
@@ -121,6 +119,13 @@ func _checkOrgAccess(r *http.Request,
 	org_config_obj, err := org_manager.GetOrgConfig(org_id)
 	if err != nil {
 		return err
+	}
+
+	// If the org is redirected, we leave ACLs choices to the remote
+	// server, so we authorize them on this end. This is safe because
+	// there is no functional org service manager for redirected orgs.
+	if org_config_obj.OrgRedirected {
+		return nil
 	}
 
 	perm, err := services.CheckAccess(

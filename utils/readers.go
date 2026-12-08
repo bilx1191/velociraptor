@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"sync"
@@ -13,6 +14,16 @@ import (
 type ReaderAtter struct {
 	mu     sync.Mutex
 	Reader io.ReadSeeker
+}
+
+func (self *ReaderAtter) Flush() {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	switch t := self.Reader.(type) {
+	case Flusher:
+		t.Flush()
+	}
 }
 
 func (self *ReaderAtter) DebugString() string {
@@ -186,5 +197,54 @@ func NewOffsetReader(reader io.ReaderAt, offset, size int64) io.ReaderAt {
 		reader: reader,
 		offset: offset,
 		length: offset + size,
+	}
+}
+
+type CountingReader struct {
+	Reader io.Reader
+	Count  int
+}
+
+func (self *CountingReader) Read(b []byte) (n int, err error) {
+	n, err = self.Reader.Read(b)
+	self.Count += n
+	return n, err
+}
+
+func NewCountingReader(r io.Reader) *CountingReader {
+	return &CountingReader{
+		Reader: r,
+	}
+}
+
+type BufferedReadSeekCloser struct {
+	*bufio.Reader
+
+	fd     io.ReadSeekCloser
+	closer func()
+}
+
+func (self *BufferedReadSeekCloser) Seek(offset int64, whence int) (int64, error) {
+	n, err := self.fd.Seek(offset, whence)
+	self.Reader.Reset(self.fd)
+	return n, err
+}
+
+func (self *BufferedReadSeekCloser) Close() error {
+	if self.closer != nil {
+		self.closer()
+	}
+	return self.fd.Close()
+}
+
+func (self *BufferedReadSeekCloser) SetCloser(fn func()) {
+	self.closer = fn
+}
+
+func NewBufferedReadSeekCloser(
+	fd io.ReadSeekCloser, size int) *BufferedReadSeekCloser {
+	return &BufferedReadSeekCloser{
+		Reader: bufio.NewReaderSize(fd, size),
+		fd:     fd,
 	}
 }

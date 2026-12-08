@@ -1,5 +1,7 @@
-//go:build windows && cgo && amd64
-// +build windows,cgo,amd64
+//go:build windows && cgo && (amd64 || arm64)
+// +build windows
+// +build cgo
+// +build amd64 arm64
 
 package etw
 
@@ -63,11 +65,7 @@ func (self *EventTraceWatcherService) SessionContext(
 	sessionContext, pres := self.sessions[name]
 	if !pres {
 		// Create a new session
-		sessionContext = &SessionContext{
-			name:            name,
-			registrations:   make(map[string]*Registration),
-			rundown_options: options.RundownOptions,
-		}
+		sessionContext = NewSessionContext(name, options)
 		self.sessions[name] = sessionContext
 	}
 

@@ -13,8 +13,8 @@ import VeloTimestamp from "../utils/time.jsx";
 import URLViewer from "../utils/url.jsx";
 import VeloAce, { SettingsButton } from '../core/ace.jsx';
 import VeloValueRenderer from '../utils/value.jsx';
-import { NavLink } from "react-router-dom";
 import ClientLink from '../clients/client-link.jsx';
+import FlowLink from '../flows/flow-link.jsx';
 import { HexViewPopup } from '../utils/hex.jsx';
 import ToolTip from '../widgets/tooltip.jsx';
 import T from '../i8n/i8n.jsx';
@@ -27,6 +27,8 @@ import VeloLog from "../widgets/logs.jsx";
 import ColumnResizer from "./column-resizer.jsx";
 import Table from 'react-bootstrap/Table';
 import { TablePaginationControl, ColumnToggle } from './paged-table.jsx';
+import NumberFormatter from '../utils/number.jsx';
+import LogLevel from '../utils/log_level.jsx';
 
 // Shows the InspectRawJson modal dialog UI.
 export class InspectRawJson extends Component {
@@ -148,9 +150,6 @@ export function PrepareData(value) {
 // Returns a formatter by type.
 export function getFormatter(column_type, text) {
     switch(column_type) {
-    case "number":
-        return (cell, row) => <span className="right-align">{cell}</span>;
-
     case "mb":
         return (cell, row) => {
             let result = parseInt(cell/1024/1024);
@@ -223,16 +222,13 @@ export function getFormatter(column_type, text) {
         };
 
     case "flow":
+    case "flow_id":
         return (cell, row) => {
             let client_id = row["ClientId"];
             if (!client_id) {
                 return cell;
             };
-            return <NavLink
-                     tabIndex="0"
-                     id={cell}
-                     to={"/collected/" + client_id + "/" + cell}>{cell}
-                   </NavLink>;
+            return <FlowLink flow_id={cell} client_id={client_id}/>;
         };
 
     case "collapsed":
@@ -334,11 +330,45 @@ export function getFormatter(column_type, text) {
                                 <VeloValueRenderer value={cell} />
                               </ContextMenu>;
 
+    case "number":
+        return (cell, row) => {
+            return <NumberFormatter value={cell}/>;
+        };
+
+        // A json object which is completely collapsed at all levels.
+    case "json/0":
+        return (cell, row) => <VeloValueRenderer
+                                value={cell}
+                                expand_map={{}} />;
+
+        // A json object which is completely collapsed at all levels
+        // except for the first level which is expanded.
+    case "json/1":
+        return (cell, row) => <VeloValueRenderer
+                                value={cell}
+                                expand_map={{0:1}} />;
+
+    case "json/2":
+        return (cell, row) => <VeloValueRenderer
+                                value={cell}
+                                expand_map={{0:1,1:1}} />;
+
+    case "json/3":
+        return (cell, row) => <VeloValueRenderer
+                                value={cell}
+                                expand_map={{0:1,1:1,2:1}} />;
+
     case "hidden":
         return (cell, row) =><></>;
 
     case "log":
         return (cell, row) =><VeloLog value={cell}/>;
+
+    case "log_level":
+        return (cell, row) =><LogLevel type={cell}/>;
+
+    case "translated":
+        return (cell, row) => { return T(cell); };
 
     default:
         console.log("Unsupported column type " + column_type);

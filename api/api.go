@@ -36,6 +36,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -48,12 +49,10 @@ import (
 	api_utils "www.velocidex.com/golang/velociraptor/api/utils"
 	artifacts_proto "www.velocidex.com/golang/velociraptor/artifacts/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
-	"www.velocidex.com/golang/velociraptor/file_store/api"
-	"www.velocidex.com/golang/velociraptor/file_store/path_specs"
+	"www.velocidex.com/golang/velociraptor/constants"
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
 	"www.velocidex.com/golang/velociraptor/grpc_client"
 	"www.velocidex.com/golang/velociraptor/logging"
-	"www.velocidex.com/golang/velociraptor/paths"
 	"www.velocidex.com/golang/velociraptor/server"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
@@ -69,51 +68,6 @@ type ApiServer struct {
 	wg                 *sync.WaitGroup
 	verbose            bool
 	api_client_factory grpc_client.APIClientFactory
-}
-
-func (self *ApiServer) CancelFlow(
-	ctx context.Context,
-	in *api_proto.ApiFlowRequest) (*api_proto.StartFlowResponse, error) {
-
-	defer Instrument("CancelFlow")()
-
-	users := services.GetUserManager()
-	user_record, org_config_obj, err := users.GetUserFromContext(ctx)
-	if err != nil {
-		return nil, Status(self.verbose, err)
-	}
-	principal := user_record.Name
-
-	permissions := acls.COLLECT_CLIENT
-	if in.ClientId == "server" {
-		permissions = acls.COLLECT_SERVER
-	}
-
-	perm, err := services.CheckAccess(org_config_obj, principal, permissions)
-	if !perm || err != nil {
-		return nil, PermissionDenied(err,
-			"User is not allowed to cancel flows.")
-	}
-
-	launcher, err := services.GetLauncher(org_config_obj)
-	if err != nil {
-		return nil, err
-	}
-	result, err := launcher.CancelFlow(
-		ctx, org_config_obj, in.ClientId, in.FlowId, principal)
-	if err != nil {
-		return nil, Status(self.verbose, err)
-	}
-
-	// Log this event as and Audit event.
-	services.LogAudit(ctx,
-		org_config_obj, principal, "CancelFlow",
-		ordereddict.NewDict().
-			Set("client", in.ClientId).
-			Set("flow_id", in.FlowId).
-			Set("details", in))
-
-	return result, nil
 }
 
 func (self *ApiServer) GetReport(
@@ -166,7 +120,10 @@ func (self *ApiServer) CollectArtifact(
 
 	// Build a request based on user input.
 	request := &flows_proto.ArtifactCollectorArgs{
-		ClientId:        in.ClientId,
+		ClientId: in.ClientId,
+
+		// Flow id may be specified to relaunch a collection.
+		FlowId:          in.FlowId,
 		Artifacts:       in.Artifacts,
 		Specs:           in.Specs,
 		Creator:         user_record.Name,
@@ -200,6 +157,12 @@ func (self *ApiServer) CollectArtifact(
 		return nil, Status(self.verbose, err)
 	}
 
+	// Allow a custom artifact to override the specified artifacts.
+	if in.AllowCustomOverrides {
+		ModifyRequestForCustomArtifacts(
+			ctx, org_config_obj, repository, request)
+	}
+
 	flow_id, err := launcher.ScheduleArtifactCollection(
 		ctx, org_config_obj, acl_manager, repository, request,
 		utils.BackgroundWriter)
@@ -210,14 +173,14 @@ func (self *ApiServer) CollectArtifact(
 	result.FlowId = flow_id
 
 	// Log this event as an Audit event.
-	services.LogAudit(ctx,
+	err = services.LogAudit(ctx,
 		org_config_obj, request.Creator, "ScheduleFlow",
 		ordereddict.NewDict().
 			Set("client", request.ClientId).
 			Set("flow_id", flow_id).
 			Set("details", request))
 
-	return result, nil
+	return result, err
 }
 
 func (self *ApiServer) ListClients(
@@ -315,10 +278,10 @@ func (self *ApiServer) LabelClients(
 	perm, err := services.CheckAccess(org_config_obj, principal, permissions)
 	if !perm || err != nil {
 		return &api_proto.APIResponse{
-				Error:        true,
-				ErrorMessage: "Permission Denied",
-			}, status.Error(codes.PermissionDenied,
-				"User is not allowed to label clients.")
+			Error:        true,
+			ErrorMessage: "Permission Denied",
+		}, status.Error(codes.PermissionDenied,
+			"User is not allowed to label clients.")
 	}
 
 	labeler := services.GetLabeler(org_config_obj)
@@ -329,22 +292,28 @@ func (self *ApiServer) LabelClients(
 				err = labeler.SetClientLabel(ctx,
 					org_config_obj, client_id, label)
 				if err == nil {
-					services.LogAudit(ctx,
+					err := services.LogAudit(ctx,
 						org_config_obj, principal, "SetClientLabel",
 						ordereddict.NewDict().
 							Set("client_id", client_id).
 							Set("label", label))
+					if err != nil {
+						return nil, Status(self.verbose, err)
+					}
 				}
 
 			case "remove":
 				err = labeler.RemoveClientLabel(ctx,
 					org_config_obj, client_id, label)
 				if err == nil {
-					services.LogAudit(ctx,
+					err := services.LogAudit(ctx,
 						org_config_obj, principal, "RemoveClientLabel",
 						ordereddict.NewDict().
 							Set("client_id", client_id).
 							Set("label", label))
+					if err != nil {
+						return nil, Status(self.verbose, err)
+					}
 				}
 
 			default:
@@ -388,11 +357,23 @@ func (self *ApiServer) GetFlowDetails(
 		return nil, Status(self.verbose, err)
 	}
 	result, err := launcher.GetFlowDetails(
-		ctx, org_config_obj, services.GetFlowOptions{Downloads: true},
+		ctx, org_config_obj, services.GetFlowOptions{
+			Request:   in.IncludeFullRequest || in.IncludeTruncatedRequest,
+			Downloads: true,
+		},
 		in.ClientId, in.FlowId)
 	if err != nil {
 		return nil, Status(self.verbose, err)
 	}
+
+	// Truncate the parameters
+	if in.IncludeTruncatedRequest && result.Context != nil {
+		truncateRequestArgs(result.Context)
+		for _, previouse_request := range result.Context.PreviousFlows {
+			truncateRequestArgs(previouse_request)
+		}
+	}
+
 	return result, nil
 }
 
@@ -420,8 +401,28 @@ func (self *ApiServer) GetFlowRequests(
 	if err != nil {
 		return nil, Status(self.verbose, err)
 	}
-	result, err := launcher.Storage().GetFlowRequests(
+
+	result, err := launcher.Storage().GetFlowTasks(
 		ctx, org_config_obj, in.ClientId, in.FlowId, in.Offset, in.Count)
+	if err != nil {
+		return nil, Status(self.verbose, err)
+	}
+
+	if in.IncludeTruncatedRequest {
+		for _, item := range result.Items {
+			if item.FlowRequest == nil {
+				continue
+			}
+			for _, action := range item.FlowRequest.VQLClientActions {
+				for _, env := range action.Env {
+					if len(env.Value) > constants.MAX_ENV_TRUNCATE_LIMIT {
+						env.Value = env.Value[:constants.MAX_ENV_TRUNCATE_LIMIT] + " ..."
+					}
+				}
+			}
+		}
+	}
+
 	return result, Status(self.verbose, err)
 }
 
@@ -453,14 +454,15 @@ func (self *ApiServer) GetUserUITraits(
 
 	for _, item := range result.Orgs {
 		if utils.IsRootOrg(item.Id) {
-			item.Name = "<root>"
-			item.Id = "root"
+			item.Name = services.ROOT_ORG_NAME
+			item.Id = services.ROOT_ORG_ID
 		}
 	}
 
 	user_options, err := users.GetUserOptions(ctx, result.Username)
 	if err == nil {
-		result.InterfaceTraits.Org = user_options.Org
+		result.InterfaceTraits.Org = org_config_obj.OrgId
+		result.InterfaceTraits.OrgName = org_config_obj.OrgName
 		result.InterfaceTraits.UiSettings = user_options.Options
 		result.InterfaceTraits.Theme = user_options.Theme
 		result.InterfaceTraits.Timezone = user_options.Timezone
@@ -471,14 +473,7 @@ func (self *ApiServer) GetUserUITraits(
 		result.InterfaceTraits.Links = user_options.Links
 		result.InterfaceTraits.DisableServerEvents = user_options.DisableServerEvents
 		result.InterfaceTraits.DisableQuarantineButton = user_options.DisableQuarantineButton
-
-		frontend_service, err := services.GetFrontendManager(org_config_obj)
-		if err == nil {
-			url, err := frontend_service.GetBaseURL(org_config_obj)
-			if err == nil {
-				result.InterfaceTraits.BasePath = url.Path
-			}
-		}
+		result.Messages = user_options.Messages
 	}
 
 	return result, nil
@@ -620,63 +615,6 @@ func (self *ApiServer) VFSRefreshDirectory(
 	return result, Status(self.verbose, err)
 }
 
-func (self *ApiServer) VFSGetBuffer(
-	ctx context.Context,
-	in *api_proto.VFSFileBuffer) (
-	*api_proto.VFSFileBuffer, error) {
-
-	defer Instrument("VFSGetBuffer")()
-
-	users := services.GetUserManager()
-	user_record, org_config_obj, err := users.GetUserFromContext(ctx)
-	if err != nil {
-		return nil, Status(self.verbose, err)
-	}
-
-	// The user may request to download a buffer from any org.
-	if !utils.CompareOrgIds(org_config_obj.OrgId, in.OrgId) {
-		org_manager, err := services.GetOrgManager()
-		if err != nil {
-			return nil, Status(self.verbose, err)
-		}
-
-		org_config_obj, err = org_manager.GetOrgConfig(in.OrgId)
-		if err != nil {
-			return nil, Status(self.verbose, err)
-		}
-	}
-
-	principal := user_record.Name
-
-	// Make sure the principal has permission in the org.
-	permissions := acls.READ_RESULTS
-	perm, err := services.CheckAccess(org_config_obj, principal, permissions)
-	if !perm || err != nil {
-		return nil, PermissionDenied(err,
-			"User is not allowed to view the VFS.")
-	}
-
-	// If a client id is specified, the path is relative to the
-	// client's storage directory, otherwise it is relative to the
-	// root of the filestore.
-	var pathspec api.FSPathSpec
-	if in.ClientId != "" {
-		pathspec = paths.NewClientPathManager(
-			in.ClientId).FSItem(in.Components)
-
-	} else if len(in.Components) > 0 {
-		pathspec = path_specs.FromGenericComponentList(in.Components)
-
-	} else {
-		return nil, status.Error(codes.InvalidArgument,
-			"Invalid pathspec")
-	}
-	result, err := vfsGetBuffer(
-		org_config_obj, in.ClientId, pathspec, in.Offset, in.Length)
-
-	return result, Status(self.verbose, err)
-}
-
 func (self *ApiServer) GetTable(
 	ctx context.Context,
 	in *api_proto.GetTableRequest) (*api_proto.GetTableResponse, error) {
@@ -699,7 +637,9 @@ func (self *ApiServer) GetTable(
 
 	result, err := tables.GetTable(ctx, org_config_obj, in, principal)
 	if err != nil {
-		return nil, Status(self.verbose, err)
+		return &api_proto.GetTableResponse{
+			Error: utils.MakeError(err),
+		}, nil
 	}
 
 	return result, nil
@@ -802,8 +742,7 @@ func (self *ApiServer) GetArtifactFile(
 
 func (self *ApiServer) SetArtifactFile(
 	ctx context.Context,
-	in *api_proto.SetArtifactRequest) (
-	*api_proto.APIResponse, error) {
+	in *api_proto.SetArtifactRequest) (*api_proto.SetArtifactResponse, error) {
 
 	defer Instrument("SetArtifactFile")()
 
@@ -816,7 +755,42 @@ func (self *ApiServer) SetArtifactFile(
 
 	permissions := acls.ARTIFACT_WRITER
 
-	// First ensure that the artifact is correct.
+	// Verify the artifact first, then only set it if there are no
+	// errors or warnings.
+	if in.Op == api_proto.SetArtifactRequest_CHECK_AND_SET {
+		state, err := checkArtifact(ctx, org_config_obj, in.Artifact)
+		if err != nil {
+			return nil, Status(self.verbose, err)
+		}
+
+		// report the errors and warnings
+		if len(state.Errors) != 0 || len(state.Warnings) != 0 {
+			res := &api_proto.SetArtifactResponse{
+				Error: true,
+			}
+
+			for _, w := range state.Warnings {
+				res.Warnings = append(res.Warnings, w.Error())
+				res.VerifierWarnings = append(
+					res.VerifierWarnings, w.AsProto())
+			}
+
+			for _, e := range state.Errors {
+				res.Errors = append(res.Errors, e.Error())
+				res.VerifierErrors = append(
+					res.VerifierErrors, e.AsProto())
+			}
+
+			return res, nil
+		}
+
+		// Fallback to regular setting.
+		in.Op = api_proto.SetArtifactRequest_SET
+	}
+
+	// We need to load the artifact to figure out what type it is
+	// first. Depending on the artifact type we need to check the
+	// relevant permission.
 	manager, err := services.GetRepositoryManager(org_config_obj)
 	if err != nil {
 		return nil, Status(self.verbose, err)
@@ -846,20 +820,20 @@ func (self *ApiServer) SetArtifactFile(
 
 	definition, err := setArtifactFile(ctx, org_config_obj, principal, in, "")
 	if err != nil {
-		message := &api_proto.APIResponse{
+		message := &api_proto.SetArtifactResponse{
 			Error:        true,
 			ErrorMessage: fmt.Sprintf("%v", err),
 		}
-		return message, errors.New(message.ErrorMessage)
+		return message, Status(self.verbose, errors.New(message.ErrorMessage))
 	}
 
-	services.LogAudit(ctx,
+	err = services.LogAudit(ctx,
 		org_config_obj, principal, "SetArtifactFile",
 		ordereddict.NewDict().
 			Set("artifact", definition.Name).
 			Set("details", in.Artifact))
 
-	return &api_proto.APIResponse{}, nil
+	return &api_proto.SetArtifactResponse{}, err
 }
 
 func (self *ApiServer) Query(
@@ -891,20 +865,43 @@ func (self *ApiServer) Query(
 		}
 	}
 
-	// Check that the principal is allowed to issue queries.
-	permissions := acls.ANY_QUERY
-	ok, err := services.CheckAccess(org_config_obj, principal, permissions)
-	if err != nil {
-		return status.Error(codes.PermissionDenied,
-			fmt.Sprintf("User %v is not allowed to run queries.",
-				principal))
+	// Check if the caller can impersonate another user
+	if in.Principal != "" && in.Principal != principal {
+		ok, err := services.CheckAccess(
+			org_config_obj, principal, acls.IMPERSONATION, acls.API_QUERY)
+		if !ok || err != nil {
+			return status.Error(codes.PermissionDenied,
+				fmt.Sprintf("User %v is not allowed to impersonate %v.",
+					principal, in.Principal))
+		}
+
+		// Allow the impersonation
+		principal = in.Principal
+		in.Principal = ""
+
+	} else {
+
+		// Check that the principal is allowed to issue queries.
+		permissions := acls.API_QUERY
+		ok, err := services.CheckAccess(org_config_obj, principal, permissions)
+		if err != nil || !ok {
+
+			return status.Error(codes.PermissionDenied,
+				fmt.Sprintf("Permission denied: User %v requires permission %v to run queries",
+					principal, permissions))
+		}
 	}
 
+	peer, ok := peer.FromContext(stream.Context())
 	if !ok {
-		return status.Error(codes.PermissionDenied, fmt.Sprintf(
-			"Permission denied: User %v requires permission %v to run queries",
-			principal, permissions))
+		return status.Error(codes.PermissionDenied, "No peer")
 	}
+
+	_ = users.SetUserStats(stream.Context(), org_config_obj, principal,
+		&api_proto.UserStats{
+			LastActiveTime: utils.GetTime().Now().Unix(),
+			LastIpAddress:  peer.Addr.String(),
+		})
 
 	return streamQuery(stream.Context(), org_config_obj, in, stream, principal)
 }
@@ -1058,9 +1055,13 @@ func (self *ApiServer) CreateDownloadFile(ctx context.Context,
 	}
 
 	// Log an audit event.
-	services.LogAudit(ctx,
+	err = services.LogAudit(ctx,
 		org_config_obj, principal, "CreateDownloadRequest",
 		ordereddict.NewDict().Set("request", in))
+	if !perm || err != nil {
+		return nil, PermissionDenied(err,
+			fmt.Sprintf("User is not allowed to create downloads (%v).", permissions))
+	}
 
 	format := ""
 	if in.JsonFormat && !in.CsvFormat {
@@ -1179,15 +1180,19 @@ func startAPIServer(
 	tls_config.ClientCAs = CA_Pool
 
 	creds := credentials.NewTLS(tls_config)
+	opts := []grpc.ServerOption{grpc.Creds(creds)}
+	if len(config_obj.GUI.RedirectedOrgs) > 0 {
+		opts = append(opts, grpc.UnaryInterceptor(ProxyInterceptor))
+	}
 
-	grpcServer := grpc.NewServer(grpc.Creds(creds))
+	grpcServer := grpc.NewServer(opts...)
 	api_proto.RegisterAPIServer(
 		grpcServer,
 		&ApiServer{
 			server_obj:         server_obj,
 			verbose:            config_obj.Verbose,
 			ca_pool:            CA_Pool,
-			api_client_factory: grpc_client.GRPCAPIClient{},
+			api_client_factory: grpc_client.Factory,
 			wg:                 wg,
 		},
 	)
@@ -1230,7 +1235,7 @@ func StartMonitoringService(
 
 	logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
 
-	env_inject_time, pres := os.LookupEnv("VELOCIRAPTOR_INJECT_API_SLEEP")
+	env_inject_time, pres := os.LookupEnv(constants.VELOCIRAPTOR_INJECT_API_SLEEP)
 	if pres {
 		logger.Info("Injecting delays for API calls since VELOCIRAPTOR_INJECT_API_SLEEP is set (only used for testing).")
 		result, err := strconv.ParseInt(env_inject_time, 0, 64)

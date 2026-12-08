@@ -23,17 +23,12 @@ import (
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
 	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
 )
 
 var (
-	tasksClearCount = promauto.NewGauge(
-		prometheus.GaugeOpts{
-			Name: "client_info_client_tasks_notifications",
-			Help: "Number of notifications received that clients have new tasks",
-		})
-
 	Clock utils.Clock = &utils.RealClock{}
 	g_id  uint64
 
@@ -104,7 +99,7 @@ func (self *ClientInfoManager) QueueMessagesForClient(
 	// to update the client record's has_tasks field. On the master
 	// node this information will be flushed on the next snapshot
 	// write.
-	completer := utils.NewCompleter(func() {
+	completer, closer := utils.NewCompleter(func() {
 		err := self.storage.Modify(ctx, self.config_obj, client_id,
 			func(client_info *services.ClientInfo) (*services.ClientInfo, error) {
 				if client_info == nil {
@@ -120,7 +115,9 @@ func (self *ClientInfoManager) QueueMessagesForClient(
 				ordereddict.NewDict().
 					Set("ClientId", client_id).
 					Set("Notify", notify),
-				"Server.Internal.ClientTasks")
+				artifacts.CLIENT_INFO_TASK.
+					WithSuperUser().
+					WithFrom("QueueMessagesForClient"))
 		}
 
 		if notify {
@@ -132,7 +129,7 @@ func (self *ClientInfoManager) QueueMessagesForClient(
 			notifier.NotifyDirectListener(client_id)
 		}
 	})
-	defer completer.GetCompletionFunc()()
+	defer closer()
 
 	client_path_manager := paths.NewClientPathManager(client_id)
 
@@ -175,8 +172,9 @@ func (self *ClientInfoManager) QueueMessageForClient(
 		return err
 	}
 
-	completer := utils.NewCompleter(func() {
-		if completion != nil {
+	completer, closer := utils.NewCompleter(func() {
+		if completion != nil &&
+			!utils.CompareFuncs(completion, utils.SyncCompleter) {
 			completion()
 		}
 
@@ -198,7 +196,8 @@ func (self *ClientInfoManager) QueueMessageForClient(
 			ordereddict.NewDict().
 				Set("ClientId", client_id).
 				Set("Notify", notify),
-			"Server.Internal.ClientTasks")
+			artifacts.CLIENT_INFO_TASK.
+				WithSuperUser().WithFrom(client_id))
 
 		if notify {
 			notifier, err := services.GetNotifier(self.config_obj)
@@ -209,7 +208,7 @@ func (self *ClientInfoManager) QueueMessageForClient(
 			notifier.NotifyDirectListener(client_id)
 		}
 	})
-	defer completer.GetCompletionFunc()()
+	defer closer()
 
 	client_path_manager := paths.NewClientPathManager(client_id)
 	return db.SetSubjectWithCompletion(self.config_obj,
@@ -320,7 +319,7 @@ func (self *ClientInfoManager) getClientTasks(
 
 					// Tack the first VQLClientAction on top of the
 					// FlowRequest for backwards compatibility. Newer clients
-					// procees FlowRequest first and ignore VQLClientAction
+					// process FlowRequest first and ignore VQLClientAction
 					// while older clients will process the VQLClientAction
 					// and ignore the FlowRequest message. In both cases the
 					// message will be valid.
@@ -370,16 +369,19 @@ func (self *ClientInfoManager) getClientTasks(
 			return nil, err
 		}
 
-		client_info_manager.Modify(ctx, client_id,
+		err = client_info_manager.Modify(ctx, client_id,
 			func(client_info *services.ClientInfo) (*services.ClientInfo, error) {
 				if client_info == nil {
-					client_info = &services.ClientInfo{}
+					client_info = &services.ClientInfo{ClientInfo: &actions_proto.ClientInfo{}}
 					client_info.ClientId = client_id
 				}
 
 				client_info.HasTasks = true
 				return client_info, nil
 			})
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return result, nil
@@ -390,7 +392,7 @@ func (self *ClientInfoManager) GetClientTasks(
 	ctx context.Context, client_id string) (
 	[]*crypto_proto.VeloMessage, error) {
 
-	// This list holds the flows that are inflight and we have not
+	// This list holds the flows that are in-flight and we have not
 	// heard from them for some time. We can actively request the
 	// client to report on them again to see how they are going.
 	var inflight_notifications []string
@@ -401,9 +403,16 @@ func (self *ClientInfoManager) GetClientTasks(
 	inflight_requests := 0
 
 	inflight_checks_enabled := true
-	if self.config_obj.Defaults != nil &&
-		self.config_obj.Defaults.DisableActiveInflightChecks {
-		inflight_checks_enabled = false
+	inflight_check_time := int64(60)
+	if self.config_obj.Defaults != nil {
+		if self.config_obj.Defaults.DisableActiveInflightChecks {
+			inflight_checks_enabled = false
+		}
+
+		if self.config_obj.Defaults.InflightCheckTime > 0 {
+			inflight_check_time = self.config_obj.Defaults.InflightCheckTime
+		}
+
 	}
 
 	now := utils.GetTime().Now().Unix()
@@ -417,7 +426,7 @@ func (self *ClientInfoManager) GetClientTasks(
 			// Gather up any stats notifications we might have
 			inflight_requests = len(client_info.InFlightFlows)
 
-			// No tasks to send and we dont have anything in flight -
+			// No tasks to send and we don't have anything in flight -
 			// just exit quickly.
 			if !client_info.HasTasks && inflight_requests == 0 {
 				return nil, noTasksError
@@ -427,13 +436,13 @@ func (self *ClientInfoManager) GetClientTasks(
 			// (could be more depending on poll).
 			if inflight_checks_enabled {
 				for k, v := range client_info.InFlightFlows {
-					if now-v > 60 {
+					if now-v > inflight_check_time {
 						inflight_notifications = append(
 							inflight_notifications, k)
 					}
 				}
 
-				// Update the time to ensure we dont send these too often.
+				// Update the time to ensure we don't send these too often.
 				for _, k := range inflight_notifications {
 					client_info.InFlightFlows[k] = utils.GetTime().Now().Unix()
 				}
@@ -465,6 +474,12 @@ func (self *ClientInfoManager) GetClientTasks(
 		max_inflight_requests = 2 + int(self.config_obj.Client.Concurrency)
 	}
 
+	// If the feature is disabled we don't have a limit on the number
+	// of tasks we send.
+	if !inflight_checks_enabled {
+		max_inflight_requests = 100000
+	}
+
 	result, err = self.getClientTasks(ctx, client_id,
 		max_inflight_requests-inflight_requests)
 	if err != nil {
@@ -487,8 +502,14 @@ func (self *ClientInfoManager) GetClientTasks(
 			// Only request status for flows that have not actually
 			// been completed.
 			flow_obj, err := launcher.GetFlowDetails(ctx, self.config_obj,
-				services.GetFlowOptions{}, client_id, n)
+				services.GetFlowOptions{
+					// Only need basic info here
+					Request: false,
+				}, client_id, n)
 			if err != nil {
+				// The flow can not be loaded - we can not check up on
+				// it any more - remove it from the in flight set.
+				resolved = append(resolved, n)
 				continue
 			}
 
@@ -505,7 +526,7 @@ func (self *ClientInfoManager) GetClientTasks(
 		}
 
 		if len(resolved) > 0 {
-			self.storage.Modify(ctx, self.config_obj, client_id,
+			err := self.storage.Modify(ctx, self.config_obj, client_id,
 				func(client_info *services.ClientInfo) (*services.ClientInfo, error) {
 					if client_info == nil ||
 						client_info.InFlightFlows == nil {
@@ -517,6 +538,9 @@ func (self *ClientInfoManager) GetClientTasks(
 					}
 					return client_info, nil
 				})
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		// Ask the client about those flows
@@ -541,7 +565,7 @@ func (self *ClientInfoManager) GetClientTasks(
 
 	if inflight_checks_enabled && len(inflight_flows) > 0 {
 
-		// Add the inflight tags to the client record immediately.
+		// Add the in-flight tags to the client record immediately.
 		err := self.storage.Modify(ctx, self.config_obj, client_id,
 			func(client_info *services.ClientInfo) (*services.ClientInfo, error) {
 				if client_info == nil {
@@ -574,7 +598,8 @@ func (self *ClientInfoManager) GetClientTasks(
 			ordereddict.NewDict().
 				Set("ClientId", client_id).
 				Set("InFlight", inflight_flows),
-			"Server.Internal.ClientScheduled")
+			artifacts.CLIENT_INFO_SCHEDULED.
+				WithSuperUser().WithFrom(client_id))
 	}
 
 	return result, nil

@@ -25,7 +25,7 @@ func (self SecretsPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("secrets", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "secrets", args)()
 
 		err := vql_subsystem.CheckAccess(scope, acls.SERVER_ADMIN)
 		if err != nil {
@@ -48,6 +48,8 @@ func (self SecretsPlugin) Call(
 
 		org_config_obj, ok := vql_subsystem.GetServerConfig(scope)
 		if !ok {
+			scope.Log("secrets: Command can only run on the server")
+			return
 		}
 
 		secrets, err := services.GetSecretsService(org_config_obj)
@@ -92,6 +94,10 @@ func (self SecretsPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *
 		Name:    "secrets",
 		Doc:     "Retrieve the list of secrets on the server.",
 		ArgType: type_map.AddType(scope, &SecretsPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			Permissions(acls.SERVER_ADMIN).
+			ExecutionContext(vql_subsystem.MasterExecutionContext).
+			Build(),
 	}
 }
 

@@ -1,3 +1,4 @@
+
 import './notebook-cell-renderer.css';
 
 import React from 'react';
@@ -26,7 +27,7 @@ import CopyCellToNotebookDialog from './notebook-copy-cell.jsx';
 import FormatTableDialog from './notebook-format-tables.jsx';
 import NotebookUploads from '../notebooks/notebook-uploads.jsx';
 import ToolTip from '../widgets/tooltip.jsx';
-
+import { quoteString } from '../utils/escapes.jsx';
 import {CancelToken} from 'axios';
 import api from '../core/api-service.jsx';
 import VeloTable, { getFormatter } from '../core/table.jsx';
@@ -46,11 +47,11 @@ class AddCellFromHunt extends React.PureComponent {
         var hunt_id = hunt["hunt_id"];
         var query = "SELECT * \nFROM hunt_results(\n";
         var sources = hunt["artifact_sources"] || hunt["start_request"]["artifacts"];
-        query += "    artifact='" + sources[0] + "',\n";
+        query += "    artifact=" + quoteString(sources[0]) + ",\n";
         for (var i=1; i<sources.length; i++) {
-            query += "    // artifact='" + sources[i] + "',\n";
+            query += "    // artifact='" + quoteString(sources[i]) + ",\n";
         }
-        query += "    hunt_id='" + hunt_id + "')\nLIMIT 50\n";
+        query += "    hunt_id=" + quoteString(hunt_id) + ")\nLIMIT 50\n";
 
         this.props.addCell(query, "VQL");
         this.props.closeDialog();
@@ -228,6 +229,7 @@ export default class NotebookCellRenderer extends React.Component {
     constructor(props) {
         super(props);
         this.myRef = React.createRef();
+        this.scrollRef = React.createRef();
     }
 
     componentDidMount() {
@@ -317,7 +319,6 @@ export default class NotebookCellRenderer extends React.Component {
 
         if (!this.state.visible && this.state.unloaded) {
             let cell = this.state.cell;
-            let cell_metadata = this.props.cell_metadata || {};
             cell.cell_id = this.props.cell_metadata.cell_id;
 
             // Take up a reasonable amount of vertical space to keep
@@ -417,7 +418,7 @@ export default class NotebookCellRenderer extends React.Component {
                        local_completions_lookup: {},
                       });
 
-        // Reset any inflight calls.
+        // Reset any in-flight calls.
         this.update_source.cancel();
         this.update_source = CancelToken.source();
 
@@ -494,7 +495,7 @@ export default class NotebookCellRenderer extends React.Component {
                        local_completions_lookup: {},
                       });
 
-        // Reset any inflight calls.
+        // Reset any in-flight calls.
         this.update_source.cancel();
         this.update_source = CancelToken.source();
 
@@ -595,14 +596,12 @@ export default class NotebookCellRenderer extends React.Component {
                         let mime_type = response.data && response.data.mime_type;
                         if (/image/.test(mime_type || "")) {
                             this.state.ace.insert(
-                                "\n<img src=\"" +
-                                    url + "\" alt=\"" +
+                                "\n<img src=\"" + url + "\" alt=\"" +
                                     filename + "\"/>\n");
                         } else {
                             this.state.ace.insert(
                                 "\n<a href=\"" +
-                                    url + "\">" +
-                                    filename + "</a>\n");
+                                    url + "\">" + filename + "</a>\n");
                         }
 
                     }, function failure(response) {
@@ -627,8 +626,8 @@ export default class NotebookCellRenderer extends React.Component {
             match = myRegexp.exec(this.state.cell.output);
         }
 
-        let content = "SELECT *\nFROM source(\n  notebook_id=\"" +
-            this.props.notebook_id + "\",\n";
+        let content = "SELECT *\nFROM source(\n  notebook_id=" +
+            quoteString(this.props.notebook_id) + ",\n";
         for(let i=0; i<tables.length;i++) {
             if(i===0) {
                 content += "  notebook_cell_table=" + tables[i]+ ",\n";
@@ -637,8 +636,8 @@ export default class NotebookCellRenderer extends React.Component {
             }
         }
 
-        content += "  notebook_cell_id=\""+ this.state.cell.cell_id +
-            "\")\nLIMIT 50\n";
+        content += "  notebook_cell_id="+ quoteString(this.state.cell.cell_id) +
+            ")\nLIMIT 50\n";
 
         this.props.addCell(this.state.cell.cell_id, "VQL", content,
                            this.state.cell.env);
@@ -653,8 +652,14 @@ export default class NotebookCellRenderer extends React.Component {
 
         return <>
                  <Dropdown.Menu>
-                     { _.map(suggestions, (x, i)=>{
-                         return <Dropdown.Item
+                   { _.map(suggestions, (x, i)=>{
+                       // Merge the suggestion environment with the
+                       // cell environment.
+                       let env = [...x.env || []];
+                       if(!_.isEmpty(this.state.cell.env)) {
+                           env = [...env, ...this.state.cell.env];
+                       }
+                       return <Dropdown.Item
                                   key={i}
 
                                   onClick={()=>{
@@ -662,7 +667,7 @@ export default class NotebookCellRenderer extends React.Component {
                                           this.state.cell.cell_id,
                                           x.type,
                                           x.input,
-                                          x.env);
+                                          env);
                                   }}
                                   title={x.name}>
                                   {x.name}
@@ -762,6 +767,23 @@ export default class NotebookCellRenderer extends React.Component {
         let selected = this.props.selected_cell_id &&
             this.state.cell.cell_id === this.props.selected_cell_id;
 
+        let cell_id = this.state.cell.cell_id;
+        let cells = (this.props.notebook_metadata &&
+                     this.props.notebook_metadata.cell_metadata) || [];
+        let pos = 0;
+        // Find the cell position.
+        for(pos=0;pos < cells.length; pos++) {
+            if(cell_id == cells[pos].cell_id) {
+                break;
+            }
+        }
+
+        // If the cell is first it can not go up.
+        let cellCanGoUp = pos !== 0;
+
+        // If the cell is last it can not go down.
+        let cellCanGoDown = pos < cells.length -1 ;
+
         // There are 3 states for the cell:
         // 1. The cell is selected but not being edited: Show the cell manipulation toolbar.
         // 2. The cell is being edited: Show the editing toolbar
@@ -815,7 +837,7 @@ export default class NotebookCellRenderer extends React.Component {
                   </Button>
                 </ToolTip>
                 <ToolTip tooltip={T("Up Cell")}>
-                  <Button disabled={this.props.notebookLocked}
+                  <Button disabled={!cellCanGoUp}
                           onClick={() => {
                               this.props.upCell(this.state.cell.cell_id);
                           }}
@@ -824,7 +846,7 @@ export default class NotebookCellRenderer extends React.Component {
                   </Button>
                 </ToolTip>
                 <ToolTip tooltip={T("Down Cell")}>
-                  <Button disabled={this.props.notebookLocked}
+                  <Button disabled={!cellCanGoDown}
                           onClick={() => {
                               this.props.downCell(this.state.cell.cell_id);
                           }}
@@ -885,7 +907,7 @@ export default class NotebookCellRenderer extends React.Component {
                       <Dropdown.Item
                         title="Markdown"
                         onClick={() => {
-                            // Preserve the current cell's environemnt for the new cell
+                            // Preserve the current cell's environment for the new cell
                             this.props.addCell(this.state.cell.cell_id, "Markdown", "", this.state.cell.env);
                         }}>
                         Markdown
@@ -957,7 +979,7 @@ export default class NotebookCellRenderer extends React.Component {
         let ace_toolbar = (
             <>
               <ButtonGroup>
-                <ToolTip tooltip={T("Undo")}>
+                <ToolTip tooltip={T("Close")}>
                   <Button onClick={() => {this.setEditing(false); }}
                           variant="default">
                     <FontAwesomeIcon icon="window-close"/>
@@ -974,7 +996,7 @@ export default class NotebookCellRenderer extends React.Component {
                     </Button>
                   </ToolTip>
                 }
-                <ToolTip tooltip={T("Save")}>
+                <ToolTip tooltip={T("Save & Run")}>
                   <Button onClick={()=>{
                               let cell = this.state.cell;
                               cell.input = this.state.ace.getValue();
@@ -1000,11 +1022,10 @@ export default class NotebookCellRenderer extends React.Component {
                 </ToolTip>
 
                 <FormControl as="select"
-                             ref={ (el) => this.element=el }
                              value={this.state.cell.type}
-                             onChange={() => {
+                             onChange={x=> {
                                  let cell = this.state.cell;
-                                 cell.type = this.element.value;
+                                 cell.type = x.currentTarget.value;
                                  this.setState({cell: cell});
                              }} >
                   { _.map(cell_types, (v, idx) => {
@@ -1018,7 +1039,7 @@ export default class NotebookCellRenderer extends React.Component {
         );
 
         return (
-            <div>
+            <div ref={this.scrollRef}>
             { this.state.showAddCellFromHunt &&
                 <AddCellFromHunt
                   addCell={(text, type, env)=>{
@@ -1036,6 +1057,7 @@ export default class NotebookCellRenderer extends React.Component {
               { this.state.showFormatTablesDialog &&
                 <FormatTableDialog
                   cell={this.state.cell}
+                  notebook_metadata={this.props.notebook_metadata}
                   saveCell={cell=>{
                       this.saveCell(cell);
                   }}
@@ -1143,6 +1165,7 @@ export default class NotebookCellRenderer extends React.Component {
                           // Extract the log level and render the
                           // classes based on it
                           let className = "";
+                          msg = msg || "";
                           let match = msg.match(/(ERROR|DEBUG|WARN|INFO|DEFAULT):(.+)/);
                           if (match) {
                               msg = match[2];

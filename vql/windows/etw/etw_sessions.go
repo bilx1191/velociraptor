@@ -1,5 +1,6 @@
-//go:build windows && amd64
-// +build windows,amd64
+//go:build windows && (amd64 || arm64)
+// +build windows
+// +build amd64 arm64
 
 package etw
 
@@ -73,7 +74,7 @@ func (self EtwSessions) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("etw_sessions", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "etw_sessions", args)()
 
 		arg := &EtwSessionsArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)

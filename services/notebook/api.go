@@ -34,7 +34,7 @@ type NotebookStore interface {
 		*api_proto.NotebookCell, error)
 
 	// progress_chan receives information about deletion. It may be
-	// nil if callers dont care about it.
+	// nil if callers don't care about it.
 	RemoveNotebookCell(
 		ctx context.Context, config_obj *config_proto.Config,
 		notebook_id, cell_id, version string,
@@ -46,6 +46,15 @@ type NotebookStore interface {
 	// The latest time of all the global notebooks. Used to work out
 	// if we need to rebuild the notebook index.
 	Version() int64
+
+	// Get the next available version number to tag notebooks.
+	GetNextVersion() int64
+
+	// Returns a result set of all the notebooks which are either
+	// owned or shared with the user.
+	GetSharedNotebooks(
+		ctx context.Context,
+		username string) (api.FSPathSpec, error)
 }
 
 type AttachmentManager interface {

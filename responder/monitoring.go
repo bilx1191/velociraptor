@@ -2,6 +2,8 @@ package responder
 
 import (
 	"context"
+	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -24,14 +26,35 @@ type MonitoringManager struct {
 	in_flight map[string]*MonitoringContext
 }
 
+func (self *MonitoringManager) reap() {
+	now := utils.GetTime().Now()
+
+	for k, v := range self.in_flight {
+		if !v.finished.IsZero() && now.Sub(v.finished) > time.Minute*5 {
+			delete(self.in_flight, k)
+		}
+	}
+}
+
 func (self *MonitoringManager) WriteProfile(
 	ctx context.Context, scope vfilter.Scope,
 	output_chan chan vfilter.Row) {
 
 	self.mu.Lock()
-	defer self.mu.Unlock()
 
+	self.reap()
+
+	var contexts []*MonitoringContext
 	for _, v := range self.in_flight {
+		contexts = append(contexts, v)
+	}
+	sort.Slice(contexts, func(i, j int) bool {
+		return contexts[i].id < contexts[j].id
+	})
+
+	self.mu.Unlock()
+
+	for _, v := range contexts {
 		output_chan <- v.Stats()
 	}
 }
@@ -40,6 +63,9 @@ func (self *MonitoringManager) WriteProfile(
 // queued in the same packet.
 func (self *MonitoringManager) flushLogMessages(ctx context.Context) {
 	self.mu.Lock()
+
+	self.reap()
+
 	snapshot := make([]*MonitoringContext, 0, len(self.in_flight))
 	for _, v := range self.in_flight {
 		snapshot = append(snapshot, v)
@@ -52,18 +78,23 @@ func (self *MonitoringManager) flushLogMessages(ctx context.Context) {
 }
 
 func (self *MonitoringManager) Context(
-	output chan *crypto_proto.VeloMessage, artifact string) *MonitoringContext {
+	output chan *crypto_proto.VeloMessage, artifact string, id int64) *MonitoringContext {
+
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	monitoring_context, pres := self.in_flight[artifact]
+	self.reap()
+
+	key := fmt.Sprintf("%s-%v", artifact, utils.GetId())
+	monitoring_context, pres := self.in_flight[key]
 	if !pres {
 		monitoring_context := &MonitoringContext{
+			id:       id,
 			output:   output,
 			artifact: artifact,
 			started:  utils.GetTime().Now(),
 		}
-		self.in_flight[artifact] = monitoring_context
+		self.in_flight[key] = monitoring_context
 		return monitoring_context
 	}
 
@@ -108,6 +139,8 @@ type MonitoringContext struct {
 	mu     sync.Mutex
 	output chan *crypto_proto.VeloMessage
 
+	id int64
+
 	log_messages      []byte
 	log_messages_id   uint64 // The ID of the first row in the log_messages buffer
 	log_message_count uint64
@@ -115,20 +148,27 @@ type MonitoringContext struct {
 
 	upload_id int64
 
-	started   time.Time
-	sent_rows uint64
-	bytes     uint64
+	started, finished time.Time
+	sent_rows         uint64
+	bytes             uint64
 }
 
 func (self *MonitoringContext) Stats() *ordereddict.Dict {
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
+	duration := "running"
+	if !self.finished.IsZero() {
+		duration = self.finished.Sub(self.started).Round(time.Second).String()
+	}
+
 	return ordereddict.NewDict().
 		Set("Artifact", self.artifact).
+		Set("QueryId", self.id).
 		Set("Started", self.started).
 		Set("StartedAgo", utils.GetTime().Now().Sub(
 			self.started).Round(time.Second).String()).
+		Set("Duration", duration).
 		Set("Logs", self.log_messages_id+self.log_message_count).
 		Set("Rows", self.sent_rows).
 		Set("JSONBytes", self.bytes)
@@ -155,7 +195,7 @@ func (self *MonitoringContext) NextUploadId() int64 {
 func (self *MonitoringContext) sendAlertMessage(
 	ctx context.Context, level string,
 
-	// msg containes serialized services.AlertMessage
+	// msg contains serialized services.AlertMessage
 	msg string) {
 
 	self.mu.Lock()
@@ -170,7 +210,7 @@ func (self *MonitoringContext) sendAlertMessage(
 			Id:           int64(id),
 			NumberOfRows: 1,
 			Jsonl: json.Format(
-				"{\"client_time\":%d,\"level\":%q,\"message\":%q}\n",
+				`{"client_time":%d,"level":%q,"message":%q}`+"\n",
 				int(utils.GetTime().Now().Unix()), level, msg),
 			Level:    logging.ALERT,
 			Artifact: self.artifact,
@@ -187,7 +227,7 @@ func (self *MonitoringContext) AddLogMessage(
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	message := json.Format("{\"client_time\":%d,\"level\":%q,\"message\":%q}\n",
+	message := json.Format(`{"client_time":%d,"level":%q,"message":%q}`+"\n",
 		int(utils.GetTime().Now().Unix()), level, msg)
 	self.log_message_count++
 	self.log_messages = append(self.log_messages, message...)
@@ -205,6 +245,13 @@ func (self *MonitoringContext) getLogMessages() (
 	self.log_messages_id = start_id + message_count
 
 	return buf, start_id, message_count
+}
+
+func (self *MonitoringContext) Close() {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	self.finished = utils.GetTime().Now()
 }
 
 func (self *MonitoringContext) flushLogMessages(ctx context.Context) {
@@ -259,13 +306,14 @@ func NewMonitoringResponder(
 	config_obj *config_proto.Config,
 	monitoring_manager *MonitoringManager,
 	output chan *crypto_proto.VeloMessage,
-	artifact string) *MonitoringResponder {
+	artifact string,
+	query_id int64) *MonitoringResponder {
 
 	return &MonitoringResponder{
 		ctx:                ctx,
 		output:             output,
 		artifact:           artifact,
-		monitoring_context: monitoring_manager.Context(output, artifact),
+		monitoring_context: monitoring_manager.Context(output, artifact, query_id),
 		config_obj:         config_obj,
 	}
 }
@@ -291,7 +339,7 @@ func (self *MonitoringResponder) AddResponse(message *crypto_proto.VeloMessage) 
 	}
 }
 
-// Monitoring queries dont have a status - the logs will be of type error.
+// Monitoring queries don't have a status - the logs will be of type error.
 func (self *MonitoringResponder) RaiseError(ctx context.Context, message string) {
 	logger := logging.GetLogger(self.config_obj, &logging.ClientComponent)
 	logger.Error("MonitoringResponder: %v", message)
@@ -308,4 +356,6 @@ func (self *MonitoringResponder) NextUploadId() int64 {
 	return self.monitoring_context.NextUploadId()
 }
 
-func (self *MonitoringResponder) Close() {}
+func (self *MonitoringResponder) Close() {
+	self.monitoring_context.Close()
+}

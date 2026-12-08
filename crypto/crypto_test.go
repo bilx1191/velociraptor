@@ -33,13 +33,14 @@ import (
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
-	"www.velocidex.com/golang/velociraptor/crypto/client"
+	"www.velocidex.com/golang/velociraptor/crypto"
 	crypto_client "www.velocidex.com/golang/velociraptor/crypto/client"
 	crypto_proto "www.velocidex.com/golang/velociraptor/crypto/proto"
 	crypto_server "www.velocidex.com/golang/velociraptor/crypto/server"
 	crypto_utils "www.velocidex.com/golang/velociraptor/crypto/utils"
 	"www.velocidex.com/golang/velociraptor/file_store/test_utils"
 	"www.velocidex.com/golang/velociraptor/utils"
+	"www.velocidex.com/golang/velociraptor/vql/networking"
 )
 
 type TestSuite struct {
@@ -103,6 +104,14 @@ func (self *TestSuite) SetupTest() {
 	self.server_manager.Resolver = crypto_client.NewInMemoryPublicKeyResolver()
 	self.server_manager.Resolver.SetPublicKey(
 		self.ConfigObj, self.client_id, &private_key.PublicKey)
+}
+
+func (self *TestSuite) TestAddPublicCerts() {
+	transport, err := networking.GetNewHttpTransport(self.ConfigObj.Client, "")
+	assert.NoError(self.T(), err)
+
+	err = crypto.AddPublicRoots(transport.TLSClientConfig.RootCAs)
+	assert.NoError(self.T(), err)
 }
 
 func (self *TestSuite) TestEncDecServerToClient() {
@@ -194,7 +203,7 @@ func (self *TestSuite) _EncryptMessageListWithSpoofedPackedMessage(
 	}
 
 	compressed_message_lists := [][]byte{plain_text}
-	output_cipher, err := client.NewCipher(self.client_id,
+	output_cipher, err := crypto_client.NewCipher(self.client_id,
 		self.client_private_key, &self.server_private_key.PublicKey)
 	if err != nil {
 		return nil, err
@@ -220,7 +229,7 @@ func (self *TestSuite) _EncryptMessageListWithSpoofedPackedMessage(
 		return nil, errors.Wrap(err, 0)
 	}
 
-	encrypted_serialized_packed_message_list, err := client.EncryptSymmetric(
+	encrypted_serialized_packed_message_list, err := crypto_client.EncryptSymmetric(
 		output_cipher.CipherProperties(),
 		serialized_packed_message_list,
 		comms.PacketIv)
@@ -230,7 +239,7 @@ func (self *TestSuite) _EncryptMessageListWithSpoofedPackedMessage(
 	}
 
 	comms.Encrypted = encrypted_serialized_packed_message_list
-	comms.FullHmac = client.CalcHMAC(comms, output_cipher.CipherProperties())
+	comms.FullHmac = crypto_client.CalcHMAC(comms, output_cipher.CipherProperties())
 
 	result, err := proto.Marshal(comms)
 	if err != nil {

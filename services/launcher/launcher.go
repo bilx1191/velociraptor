@@ -1,7 +1,7 @@
 /*
   Launches new collection against clients.
 
-  Artifacts are YAML files which encapsultate VQL queries in human
+  Artifacts are YAML files which encapsulate VQL queries in human
   readable contextual package. The launcher service is responsible for
   compiling artifacts into direct client requests. Clients run direct
   VQL statements derived from the artifacts, while users write,
@@ -102,7 +102,7 @@
 
   ## Summary
 
-  The following rules summarise if the artifact is collected in
+  The following rules summarize if the artifact is collected in
   parallel mode (i.e. sources in separate requests) or Serial Mode
   (i.e. all sources in the same request).
 
@@ -118,18 +118,23 @@ package launcher
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-errors/errors"
 	"google.golang.org/protobuf/proto"
 	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
+	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	"www.velocidex.com/golang/velociraptor/artifacts"
 	artifacts_proto "www.velocidex.com/golang/velociraptor/artifacts/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/constants"
 	crypto_proto "www.velocidex.com/golang/velociraptor/crypto/proto"
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
+	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/logging"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
@@ -197,8 +202,10 @@ func (self *Launcher) CompileCollectorArgs(
 
 		// Batching control
 		var local_cpu_limit float32
-		var max_batch_wait, max_batch_rows uint64
+		var max_batch_wait uint64 // seconds
+		var max_batch_rows uint64
 		var max_batch_row_buffer uint64
+		var local_timeout uint64 // seconds
 
 		if config_obj != nil && config_obj.Defaults != nil {
 			max_batch_rows = config_obj.Defaults.MaxRows
@@ -207,7 +214,8 @@ func (self *Launcher) CompileCollectorArgs(
 		}
 
 		if collector_request.AllowCustomOverrides {
-			artifact, _ = repository.Get(ctx, config_obj, "Custom."+spec.Artifact)
+			artifact, _ = repository.Get(
+				ctx, config_obj, "Custom."+spec.Artifact)
 		}
 
 		if artifact == nil {
@@ -226,8 +234,7 @@ func (self *Launcher) CompileCollectorArgs(
 		}
 
 		// Make sure the user can collect this artifact.
-		err := CheckAccess(
-			config_obj, artifact, collector_request, acl_manager)
+		err := CheckAccess(artifact, collector_request.ClientId, acl_manager)
 		if err != nil {
 			return nil, err
 		}
@@ -259,6 +266,10 @@ func (self *Launcher) CompileCollectorArgs(
 			if artifact.Resources.MaxBatchRowsBuffer > max_batch_row_buffer {
 				max_batch_row_buffer = artifact.Resources.MaxBatchRowsBuffer
 			}
+
+			if artifact.Resources.Timeout > local_timeout {
+				local_timeout = artifact.Resources.Timeout
+			}
 		}
 
 		// If the spec specifies a value it overrides the artifact
@@ -279,6 +290,13 @@ func (self *Launcher) CompileCollectorArgs(
 			max_batch_wait = spec.MaxBatchWait
 		}
 
+		if spec.Timeout > 0 {
+			local_timeout = spec.Timeout
+		}
+
+		// Expand the artifact into multiple separate requests
+		// artifacts. Each single artifact will be converted into a
+		// separate request.
 		for _, expanded_artifact := range expandArtifacts(artifact) {
 			vql_collector_args, err := self.GetVQLCollectorArgs(
 				ctx, config_obj, repository, expanded_artifact,
@@ -289,6 +307,10 @@ func (self *Launcher) CompileCollectorArgs(
 
 			if local_cpu_limit > 0 {
 				vql_collector_args.CpuLimit = local_cpu_limit
+			}
+
+			if local_timeout > 0 {
+				vql_collector_args.Timeout = local_timeout
 			}
 
 			vql_collector_args.MaxRow = max_batch_rows
@@ -313,6 +335,7 @@ func (self *Launcher) CompileCollectorArgs(
 				vql_collector_args.IopsLimit = collector_request.IopsLimit
 			}
 
+			// If there is a timeout set on the collection, use that, otherwise default to the artifact timeout.
 			if collector_request.Timeout > 0 {
 				vql_collector_args.Timeout = collector_request.Timeout
 			}
@@ -338,6 +361,12 @@ func (self *Launcher) CompileCollectorArgs(
 
 	if collector_request.MaxUploadBytes == 0 {
 		collector_request.MaxUploadBytes = max_upload_bytes
+	}
+
+	// Enforce a max upload limit if it is not specified by anything
+	// else.
+	if collector_request.MaxUploadBytes == 0 {
+		collector_request.MaxUploadBytes = 1024 * 1024 * 1024 // 1Gb
 	}
 
 	if collector_request.Timeout == 0 {
@@ -370,13 +399,16 @@ func (self *Launcher) CompileCollectorArgs(
 // the rules at the top of this file. Each single source artifact will
 // be converted to a single client request.
 func expandArtifacts(artifact *artifacts_proto.Artifact) []*artifacts_proto.Artifact {
-	if artifact.Type == "server_event" || artifact.Type == "client_event" {
+	artifact_mode := artifact_modes.ModeNameToMode(artifact.Type)
+
+	// Event artifacts are handled especially.
+	if artifact_mode.IsEvent() {
 		result := []*artifacts_proto.Artifact{}
 		for _, source := range artifact.Sources {
 			new_artifact := proto.Clone(artifact).(*artifacts_proto.Artifact)
 			new_artifact.Sources = []*artifacts_proto.ArtifactSource{source}
 			// A precondition at the source level will
-			// override an artifact wide preconditon.
+			// override an artifact wide precondition.
 			if source.Precondition != "" {
 				new_artifact.Precondition = source.Precondition
 			}
@@ -481,6 +513,12 @@ func (self *Launcher) EnsureToolsDeclared(
 		_, err = inventory.GetToolInfo(
 			ctx, config_obj, tool.Name, tool.Version)
 		if err != nil {
+			// If the tool is not found, we add it first and try again.
+			if !errors.Is(err, utils.NotFoundError) {
+				// All other errors are fatal.
+				return err
+			}
+
 			// Add tool info if it is not known but do not
 			// override existing tool. This allows the
 			// admin to override tools from the artifact
@@ -525,31 +563,40 @@ func AddToolDependency(
 		Value: tool_info.Filename,
 	})
 
+	vql_collector_args.Env = append(vql_collector_args.Env, &actions_proto.VQLEnv{
+		Key:   fmt.Sprintf("Tool_%v_VERSION", tool_info.Name),
+		Value: tool_info.Version,
+	})
+
 	// Support local filesystem access for local tools.
 	if tool_info.ServePath != "" {
 		vql_collector_args.Env = append(vql_collector_args.Env, &actions_proto.VQLEnv{
 			Key:   fmt.Sprintf("Tool_%v_PATH", tool_info.Name),
 			Value: tool_info.ServePath,
 		})
-	} else if tool_info.ServeUrl != "" {
-		// Where to download the binary from.
-		url := ""
 
-		// If we dont want to serve the binary locally, just
-		// tell the client where to get it from.
-		if tool_info.ServeUrl != "" {
-			url = tool_info.ServeUrl
-
-		} else if tool_info.Url != "" {
-			url = tool_info.Url
-
-		} else if config_obj.Client != nil {
-			url = config_obj.Client.ServerUrls[0] + "public/" + tool_info.FilestorePath
-		}
-
+	} else if len(tool_info.ServeUrls) > 0 {
 		vql_collector_args.Env = append(vql_collector_args.Env, &actions_proto.VQLEnv{
 			Key:   fmt.Sprintf("Tool_%v_URL", tool_info.Name),
-			Value: url,
+			Value: tool_info.ServeUrls[0],
+		})
+
+		serialized_urls := json.MustMarshalString(tool_info.ServeUrls)
+		vql_collector_args.Env = append(vql_collector_args.Env, &actions_proto.VQLEnv{
+			Key:   fmt.Sprintf("Tool_%v_URLs", tool_info.Name),
+			Value: serialized_urls,
+		})
+
+	} else if tool_info.Url != "" {
+		vql_collector_args.Env = append(vql_collector_args.Env, &actions_proto.VQLEnv{
+			Key:   fmt.Sprintf("Tool_%v_URL", tool_info.Name),
+			Value: tool_info.Url,
+		})
+
+		serialized_urls := json.MustMarshalString([]string{tool_info.Url})
+		vql_collector_args.Env = append(vql_collector_args.Env, &actions_proto.VQLEnv{
+			Key:   fmt.Sprintf("Tool_%v_URLs", tool_info.Name),
+			Value: serialized_urls,
 		})
 	}
 	return nil
@@ -597,7 +644,7 @@ func (self *Launcher) ScheduleArtifactCollection(
 			}
 
 			// Queue and notify the client about the new tasks
-			client_manager.QueueMessageForClient(
+			_ = client_manager.QueueMessageForClient(
 				ctx, collector_request.ClientId, task,
 				services.NOTIFY_CLIENT, completion)
 		})
@@ -616,50 +663,180 @@ func (self *Launcher) WriteArtifactCollectionRecord(
 	}
 
 	client_id := collector_request.ClientId
-	err = client_manager.ValidateClientId(client_id)
+	err = client_manager.ValidateClientId(client_id, services.SERVER_OK)
 	if err != nil {
 		return "", err
 	}
 
-	session_id := collector_request.FlowId
-	if session_id == "" {
-		session_id = utils.NewFlowId(client_id)
+	// If the client id is not known, refuse to schedule messages to
+	// it.
+	_, err = services.GetClientInfoItem(
+		ctx, config_obj, client_id, services.CheckForPresence)
+	if err != nil {
+		return "", err
 	}
 
+	// The session Id we use to store the flow.
+	existing_flow, server_session_id, client_session_id := self.calculateSessionId(
+		ctx, config_obj, client_id, collector_request.FlowId)
+
+	// Record the final client side flow id in the request object.
+	collector_request.FlowId = client_session_id
+
+	collection_context, task, err := self.buildCollectionContext(
+		ctx, config_obj, collector_request, vql_collector_args,
+		server_session_id, client_session_id)
+	if err != nil {
+		return "", err
+	}
+
+	// If this is a resumable flow:
+	// 1.  Move the previous request to the previous flows list.
+	// 2. Assign the new request to the flow request.
+	if existing_flow != nil {
+		previous_flows := existing_flow.Context.PreviousFlows
+		existing_flow.Context.PreviousFlows = nil
+		previous_flows = append(previous_flows, existing_flow.Context)
+		collection_context.PreviousFlows = previous_flows
+	}
+
+	// Handle server flows especially.
+	if client_id == constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
+		err := self.scheduleServerCollection(ctx, config_obj, collector_request,
+			collection_context, task)
+		return collection_context.SessionId, err
+	}
+
+	// Write the flow on the index only if the flow was not
+	// resumed. Otherwise it should already be in the index.
+	if existing_flow == nil {
+		err = self.Storage().WriteFlowIndex(ctx, config_obj, collection_context)
+	}
+
+	err = self.scheduleClientCollection(ctx, config_obj,
+		collector_request, collection_context, task, completion)
+
+	return collection_context.SessionId, err
+}
+
+// Calculates the session id to store the flow under. For flows with
+// child sessions, the flow is stored under the parent's flow id, but
+// we send the child flow to the client.
+func (self *Launcher) calculateSessionId(
+	ctx context.Context,
+	config_obj *config_proto.Config,
+	client_id, session_id string) (
+	existing_flow *api_proto.FlowDetails,
+	// The session_id we save the flow under.
+	server_session_id string,
+
+	// The session_id we sent to the client.
+	client_session_id string) {
+
+	var err error
+
+	// If the session_id contains a / it is a relative child
+	// flow. Relative flow results will be stored inside the parent's
+	// collection by ClientFlowRunner . However, the client treats
+	// them as separate flows.
+
+	// The special flow ID ending with "/S" will create a new session
+	// and immediately resume it.
+	if strings.HasPrefix(session_id, "/S") {
+		session_id = utils.NewFlowId(client_id)
+		client_session_id = session_id + "/S"
+
+	} else if session_id == "" {
+		session_id = utils.NewFlowId(client_id)
+		client_session_id = session_id
+
+	} else {
+		// session id is e.g "F.1234/4":
+		// 1. The client receives this exact session
+		// 2. The server receives the base session id "F.1234"
+		client_session_id = session_id
+		var child_session_id string
+		session_id, child_session_id = utils.SplitSessionIdToParentAndChild(session_id)
+
+		// The user asked for a pre-determined flow id. It might be an
+		// existing flow. In this case we operate in flow append
+		// mode. If the child_session_id is empty make a unique one to
+		// create a valid child_session_id.
+		existing_flow, err = self.GetFlowDetails(ctx, config_obj,
+			services.GetFlowOptions{
+				// We need to modify the flow requests for resuming.
+				Request: true,
+			}, client_id, session_id)
+
+		// There is an existing flow, record the previous flows.
+		if err == nil &&
+			existing_flow.Context != nil &&
+			existing_flow.Context.Request != nil &&
+			child_session_id == "" {
+
+			// When relaunching a flow, we modify the flow id we send
+			// to the client to distinguish it from its parent flow.
+			client_session_id = fmt.Sprintf("%s/%d", session_id,
+				len(existing_flow.Context.PreviousFlows))
+		}
+	}
+
+	return existing_flow, session_id, client_session_id
+}
+
+func (self *Launcher) buildCollectionContext(
+	ctx context.Context,
+	config_obj *config_proto.Config,
+	collector_request *flows_proto.ArtifactCollectorArgs,
+	vql_collector_args []*actions_proto.VQLCollectorArgs,
+	server_session_id, client_session_id string) (
+	collection_context *flows_proto.ArtifactCollectorContext,
+	task *crypto_proto.VeloMessage, err error) {
+
 	// How long to batch log messages for on the client.
-	batch_delay := uint64(2000)
+	batch_delay := time.Second * 2
 	if collector_request.LogBatchTime > 0 {
-		batch_delay = collector_request.LogBatchTime
+		batch_delay = time.Second * time.Duration(
+			collector_request.LogBatchTime)
 	} else if config_obj.Frontend != nil &&
 		config_obj.Frontend.Resources != nil &&
 		config_obj.Frontend.Resources.DefaultLogBatchTime > 0 {
-		batch_delay = config_obj.Frontend.Resources.DefaultLogBatchTime
+		batch_delay = time.Second * time.Duration(
+			config_obj.Frontend.Resources.DefaultLogBatchTime)
 	}
 
 	// Compile all the requests into specific tasks to be sent to the
 	// client.
-	task := &crypto_proto.VeloMessage{
-		SessionId: session_id,
+	task = &crypto_proto.VeloMessage{
+		SessionId: client_session_id,
 		RequestId: constants.ProcessVQLResponses,
 		FlowRequest: &crypto_proto.FlowRequest{
-			LogBatchTime:   batch_delay,
+			LogBatchTime:   uint64(batch_delay.Seconds()),
 			MaxRows:        collector_request.MaxRows,
 			MaxLogs:        collector_request.MaxLogs,
 			MaxUploadBytes: collector_request.MaxUploadBytes,
 		},
 	}
 
+	if config_obj.Datastore.Compression == "zlib" {
+		task.FlowRequest.Compression = crypto_proto.FlowRequest_ZLIB
+	}
+
+	if config_obj.Frontend.CollectionErrorRegex != "" {
+		task.FlowRequest.LogErrorRegex = config_obj.Frontend.CollectionErrorRegex
+	}
+
 	if collector_request.TraceFreqSec > 0 {
 		task.FlowRequest.Trace, err = self.calculateTraceQuery(ctx, config_obj,
 			collector_request.TraceFreqSec)
 		if err != nil {
-			return "", err
+			return nil, nil, err
 		}
 	}
 
 	for _, arg := range vql_collector_args {
 		// If sending to the server, record who actually launched this.
-		if client_id == "server" {
+		if collector_request.ClientId == constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
 			arg.Principal = collector_request.Creator
 		}
 
@@ -673,65 +850,100 @@ func (self *Launcher) WriteArtifactCollectionRecord(
 	}
 
 	// Generate a new collection context for this flow.
-	collection_context := &flows_proto.ArtifactCollectorContext{
-		SessionId:           session_id,
+	collection_context = &flows_proto.ArtifactCollectorContext{
+		SessionId:           server_session_id,
 		CreateTime:          uint64(utils.GetTime().Now().UnixNano() / 1000),
 		State:               flows_proto.ArtifactCollectorContext_RUNNING,
 		Request:             collector_request,
-		ClientId:            client_id,
+		ClientId:            collector_request.ClientId,
 		TotalRequests:       int64(len(vql_collector_args)),
 		OutstandingRequests: int64(len(vql_collector_args)),
 	}
 
-	// Record the tasks for provenance of what we actually did.
-	err = self.Storage().WriteTask(
-		ctx, config_obj, client_id, redactTask(task))
+	return collection_context, task, nil
+}
+
+func (self *Launcher) scheduleServerCollection(
+	ctx context.Context,
+	config_obj *config_proto.Config,
+	collector_request *flows_proto.ArtifactCollectorArgs,
+	collection_context *flows_proto.ArtifactCollectorContext,
+	task *crypto_proto.VeloMessage) error {
+
+	err := self.Storage().WriteTask(
+		ctx, config_obj, collector_request.ClientId, redactTask(task))
 	if err != nil {
-		return "", err
+		return err
 	}
 
-	// Run server artifacts inline.
-	if client_id == "server" {
-		server_artifacts_service, err := services.GetServerArtifactRunner(
-			config_obj)
-		if err != nil {
-			return "", err
-		}
+	// Write the collection object so the GUI can start tracking
+	// it. Redact the request object from sensitive parameters.
+	redacted := redactCollectContext(collection_context)
+	err = self.Storage().WriteFlow(
+		ctx, config_obj, redacted,
+		services.GetFlowOptions{
+			// The request was updated so write it to storage.
+			Request: true,
+		},
+		utils.BackgroundWriter)
+	if err != nil {
+		return err
+	}
 
-		// Write the collection object so the GUI can start tracking
-		// it.
-		redacted := redactCollectContext(collection_context)
-		err = self.Storage().WriteFlow(
-			ctx, config_obj, redacted, utils.BackgroundWriter)
-		if err != nil {
-			return "", err
-		}
+	// Write the flow on the index.
+	err = self.Storage().WriteFlowIndex(ctx, config_obj, redacted)
+	if err != nil {
+		return err
+	}
 
-		// Write the flow on the index.
-		err = self.Storage().WriteFlowIndex(ctx, config_obj, redacted)
-		if err != nil {
-			return "", err
-		}
+	// Do not actually schedule the collection, just write the record.
+	if collector_request.DoNotSchedule {
+		return nil
+	}
 
-		err = server_artifacts_service.LaunchServerArtifact(
-			config_obj, session_id, task.FlowRequest, collection_context)
-		return collection_context.SessionId, err
+	// Schedule the collection in line.
+	server_artifacts_service, err := services.GetServerArtifactRunner(
+		config_obj)
+	if err != nil {
+		return err
+	}
+
+	return server_artifacts_service.LaunchServerArtifact(
+		config_obj, collection_context.SessionId, task.FlowRequest, collection_context)
+}
+
+func (self *Launcher) scheduleClientCollection(
+	ctx context.Context,
+	config_obj *config_proto.Config,
+	collector_request *flows_proto.ArtifactCollectorArgs,
+	collection_context *flows_proto.ArtifactCollectorContext,
+	task *crypto_proto.VeloMessage,
+	completion func(task *crypto_proto.VeloMessage)) error {
+
+	// Schedule the task for the client.
+	err := self.Storage().WriteTask(
+		ctx, config_obj, collector_request.ClientId, redactTask(task))
+	if err != nil {
+		return err
 	}
 
 	// Store the collection_context first, then queue all the tasks.
 	err = self.Storage().WriteFlow(ctx, config_obj,
 		redactCollectContext(collection_context),
+		services.GetFlowOptions{
+			// The request was updated so write it to storage.
+			Request: true,
+		},
 
+		// When finally stored, queue the task to the client.
 		func() {
 			completion(task)
 		})
 	if err != nil {
-		return "", err
+		return err
 	}
 
-	// Write the flow on the index.
-	err = self.Storage().WriteFlowIndex(ctx, config_obj, collection_context)
-	return collection_context.SessionId, err
+	return err
 }
 
 // Adds any parameters set in the ArtifactCollectorArgs into the
@@ -777,7 +989,7 @@ func NewLauncherService(
 	wg *sync.WaitGroup,
 	config_obj *config_proto.Config) (services.Launcher, error) {
 
-	// The laucher service is also created on the client to ensure it
+	// The launcher service is also created on the client to ensure it
 	// can compile artifacts etc. But it does not make sense to
 	// actually store any of the flows on the client. We therefore
 	// install a dummy storer which just returns errors for any
@@ -786,8 +998,12 @@ func NewLauncherService(
 		return &Launcher{Storage_: &DummyStorer{}}, nil
 	}
 
-	res := &Launcher{
-		Storage_: NewFlowStorageManager(ctx, config_obj, wg),
+	storage, err := NewFlowStorageManager(ctx, config_obj, wg)
+	if err != nil {
+		return nil, err
 	}
-	return res, nil
+
+	return &Launcher{
+		Storage_: storage,
+	}, nil
 }

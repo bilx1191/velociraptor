@@ -8,9 +8,7 @@ import (
 	"github.com/Velocidex/ordereddict"
 	"www.velocidex.com/golang/velociraptor/accessors"
 	"www.velocidex.com/golang/velociraptor/acls"
-	"www.velocidex.com/golang/velociraptor/artifacts"
-	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
-	"www.velocidex.com/golang/velociraptor/vql"
+	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/velociraptor/vql/readers"
 	"www.velocidex.com/golang/vfilter"
@@ -32,7 +30,8 @@ func (self JournalPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *
 		Name:     "parse_journald",
 		Doc:      "Parse a journald file.",
 		ArgType:  type_map.AddType(scope, &JournalPluginArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Version:  2,
 	}
 }
 
@@ -43,18 +42,13 @@ func (self JournalPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("parse_journald", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "parse_journald", args)()
+		defer utils.RecoverVQL(scope)
 
 		arg := &JournalPluginArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
 		if err != nil {
 			scope.Log("parse_journald: %v", err)
-			return
-		}
-
-		err = vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
-		if err != nil {
-			scope.Log("parse_journald: %s", err)
 			return
 		}
 
@@ -75,12 +69,13 @@ func (self JournalPlugin) Call(
 					scope.Log("parse_journald: %v", err)
 					return
 				}
+				defer journal.Close()
 
 				journal.RawLogs = arg.Raw
 				journal.MinTime = arg.StartTime
 				journal.MaxTime = arg.EndTime
 
-				for log := range journal.GetLogs() {
+				for log := range journal.GetLogs(ctx) {
 					select {
 					case <-ctx.Done():
 						return
@@ -110,7 +105,7 @@ func (self WatchJournaldPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("watch_journald", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "watch_journald", args)()
 
 		arg := &WatchJournalPluginArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -119,28 +114,19 @@ func (self WatchJournaldPlugin) Call(
 			return
 		}
 
-		err = vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
+		// Make sure we can actually read the files.
+		err = vql_subsystem.CheckAccess(scope, acls.FILESYSTEM_READ)
 		if err != nil {
-			scope.Log("watch_journald: %v", err)
+			scope.Log("watch_evtx: %s", err.Error())
 			return
 		}
-
-		// This plugin needs to be running on clients which have no
-		// server config object.
-		client_config_obj, ok := artifacts.GetConfig(scope)
-		if !ok {
-			scope.Log("watch_journald: unable to get config")
-			return
-		}
-
-		config_obj := &config_proto.Config{Client: client_config_obj}
 
 		event_channel := make(chan vfilter.Row)
 
 		// Register the output channel as a listener to the
 		// global event.
 		for _, filename := range arg.Filenames {
-			cancel := GlobalJournaldService(config_obj).Register(
+			cancel := gJournaldService.Register(
 				filename, arg.Accessor, ctx, scope,
 				arg.Raw, event_channel)
 
@@ -169,10 +155,12 @@ func (self WatchJournaldPlugin) Call(
 
 func (self WatchJournaldPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:     "watch_journald",
-		Doc:      "Watch a journald file and stream events from it. ",
-		ArgType:  type_map.AddType(scope, &WatchJournalPluginArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Name:    "watch_journald",
+		Doc:     "Watch a journald file and stream events from it. ",
+		ArgType: type_map.AddType(scope, &WatchJournalPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			Event().
+			Permissions(acls.FILESYSTEM_READ).Build(),
 	}
 }
 

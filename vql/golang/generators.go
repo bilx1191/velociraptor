@@ -6,7 +6,9 @@ import (
 
 	"github.com/Velocidex/ordereddict"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	"www.velocidex.com/golang/velociraptor/services"
+	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -14,7 +16,7 @@ import (
 )
 
 type Generator struct {
-	name                   string
+	name                   artifact_modes.QueueName
 	description            string
 	disable_file_buffering bool
 }
@@ -79,7 +81,7 @@ func (self *GeneratorFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("generate", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "generate", args)()
 
 	arg := &GeneratorArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -107,12 +109,15 @@ func (self *GeneratorFunction) Call(ctx context.Context,
 	// A channel to send our events on
 	generator_chan := make(chan *ordereddict.Dict)
 
+	queue_name := artifact_modes.NewQueueName(
+		arg.Name, artifact_modes.MODE_NOTEBOOK)
+
 	// Try to register this generator but if it is already registered
 	// just wrap the existing one and return it.
-	err = b.RegisterGenerator(generator_chan, arg.Name)
+	err = b.RegisterGenerator(generator_chan, queue_name)
 	if err == services.AlreadyRegisteredError {
 		return Generator{
-			name:                   arg.Name,
+			name:                   queue_name,
 			description:            arg.Description,
 			disable_file_buffering: !arg.WithFileBuffering,
 		}
@@ -123,10 +128,16 @@ func (self *GeneratorFunction) Call(ctx context.Context,
 	sub_ctx, cancel := context.WithCancel(ctx)
 
 	// Remove the generator when the scope destroys.
-	vql_subsystem.GetRootScope(scope).AddDestructor(func() {
+	err = vql_subsystem.GetRootScope(scope).AddDestructor(func() {
 		scope.Log("generate: Removing generator %v", arg.Name)
 		cancel()
 	})
+	if err != nil {
+		scope.Log("generate: %v", err)
+		cancel()
+	}
+
+	principal := utils.GetSuperuserName(config_obj)
 
 	go func() {
 		defer close(generator_chan)
@@ -141,7 +152,7 @@ func (self *GeneratorFunction) Call(ctx context.Context,
 		}
 
 		if arg.FanOut > 0 {
-			b.WaitForListeners(sub_ctx, arg.Name, arg.FanOut)
+			b.WaitForListeners(sub_ctx, queue_name, arg.FanOut)
 		}
 
 		for item := range arg.Query.Eval(sub_ctx, scope) {
@@ -149,23 +160,27 @@ func (self *GeneratorFunction) Call(ctx context.Context,
 			select {
 			case <-sub_ctx.Done():
 				return
-			case generator_chan <- materialized:
+
+				// Tag the row with the source that generated it.
+			case generator_chan <- materialized.
+				Set("_Source", principal):
 			}
 		}
 	}()
 
 	return Generator{
-		name:                   arg.Name,
+		name:                   queue_name,
 		disable_file_buffering: !arg.WithFileBuffering,
 	}
 }
 
 func (self GeneratorFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "generate",
-		Doc:     "Create a named generator that receives rows from the query.",
-		ArgType: type_map.AddType(scope, &GeneratorArgs{}),
-		Version: 2,
+		Name:     "generate",
+		Doc:      "Create a named generator that receives rows from the query.",
+		ArgType:  type_map.AddType(scope, &GeneratorArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		Version:  3,
 	}
 }
 

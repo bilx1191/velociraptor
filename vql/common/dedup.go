@@ -29,7 +29,7 @@ func (self DedupPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("dedup", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "dedup", args)()
 
 		arg := &DedupPluginArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -50,7 +50,7 @@ func (self DedupPlugin) Call(
 		defer lru.Close()
 
 		lru.SetCacheSizeLimit(int(arg.Size))
-		lru.SetTTL(time.Second * time.Duration(arg.Timeout))
+		_ = lru.SetTTL(time.Second * time.Duration(arg.Timeout))
 
 		event_chan := arg.Query.Eval(ctx, scope)
 
@@ -82,7 +82,7 @@ func (self DedupPlugin) Call(
 					return
 
 				case output_chan <- row:
-					lru.Set(key_str, true)
+					_ = lru.Set(key_str, true)
 				}
 			}
 		}
@@ -93,9 +93,10 @@ func (self DedupPlugin) Call(
 
 func (self DedupPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:    "dedup",
-		Doc:     "Dedups the query based on a column. This will suppress rows with identical values for the key column",
-		ArgType: type_map.AddType(scope, &DedupPluginArgs{}),
+		Name:     "dedup",
+		Doc:      "Dedups the query based on a column. This will suppress rows with identical values for the key column",
+		ArgType:  type_map.AddType(scope, &DedupPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 

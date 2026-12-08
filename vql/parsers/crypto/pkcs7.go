@@ -10,6 +10,7 @@ import (
 	"www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
 
+	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 )
 
@@ -20,9 +21,10 @@ type ParsePKCS7Function struct{}
 
 func (self ParsePKCS7Function) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "parse_pkcs7",
-		Doc:     "Parse a DER encoded pkcs7 string into an object.",
-		ArgType: type_map.AddType(scope, &ParsePKCS7FunctionArg{}),
+		Name:     "parse_pkcs7",
+		Doc:      "Parse a DER encoded pkcs7 string into an object.",
+		ArgType:  type_map.AddType(scope, &ParsePKCS7FunctionArg{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -30,7 +32,8 @@ func (self ParsePKCS7Function) Call(
 	ctx context.Context, scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("parse_pkcs7", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "parse_pkcs7", args)()
+	defer utils.RecoverVQL(scope)
 
 	arg := &ParsePKCS7FunctionArg{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -55,9 +58,10 @@ type ParseX509Function struct{}
 
 func (self ParseX509Function) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "parse_x509",
-		Doc:     "Parse a DER encoded x509 string into an object.",
-		ArgType: type_map.AddType(scope, &ParseX509FunctionArg{}),
+		Name:     "parse_x509",
+		Doc:      "Parse a DER encoded x509 string into an object.",
+		ArgType:  type_map.AddType(scope, &ParseX509FunctionArg{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -65,7 +69,8 @@ func (self ParseX509Function) Call(
 	ctx context.Context, scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("parse_x509", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "parse_x509", args)()
+	defer utils.RecoverVQL(scope)
 
 	arg := &ParseX509FunctionArg{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)

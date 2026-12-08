@@ -39,6 +39,7 @@ import (
 	"golang.org/x/sys/windows/svc/debug"
 	"golang.org/x/sys/windows/svc/eventlog"
 	"golang.org/x/sys/windows/svc/mgr"
+	"www.velocidex.com/golang/velociraptor/config"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	crypto_utils "www.velocidex.com/golang/velociraptor/crypto/utils"
 	"www.velocidex.com/golang/velociraptor/executor"
@@ -247,7 +248,7 @@ func installService(
 		logger.Info("SetRecoveryActions() failed: %s", err)
 	}
 
-	// Try to create an event source but dont sweat it if it does
+	// Try to create an event source but don't sweat it if it does
 	// not work.
 	err = eventlog.InstallAsEventCreate(
 		"velociraptor", eventlog.Error|eventlog.Warning|eventlog.Info)
@@ -398,19 +399,22 @@ func loadClientConfig() (*config_proto.Config, error) {
 
 		// If the config path is not specified we look for the config
 		// file next to the service executable.
-		WithFileLoader(strings.TrimSuffix(
+		WithOptionalFileLoader(strings.TrimSuffix(
 			executable, filepath.Ext(executable)) + ".config.yaml").
 		WithRequiredClient().
 		WithWriteback().LoadAndValidate()
 	if err != nil {
 		// Config obj is not valid here, we can not actually
-		// log anything since we dont know where to send it so
+		// log anything since we don't know where to send it so
 		// prelog instead.
 		Prelog("Failed to load %v: %v will try again soon.\n", err, *config_path)
 		return nil, err
 	}
 
 	tempfile.SetTempfile(config_obj)
+
+	// Strip out any non-client related settings.
+	config_obj = config.GetClientConfig(config_obj)
 
 	// Make sure the config is ok.
 	err = crypto_utils.VerifyConfig(config_obj)
@@ -582,6 +586,7 @@ func runOnce(ctx context.Context,
 	}
 
 	maybeWritePanicFile(log_name, config_obj)
+	_ = InstallAuditlogger()
 
 	writeback_service := writeback.GetWritebackService()
 	writeback, err := writeback_service.GetWriteback(config_obj)

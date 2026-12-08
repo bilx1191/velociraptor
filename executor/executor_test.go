@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -67,6 +68,19 @@ type ExecutorTestSuite struct {
 	test_utils.TestSuite
 
 	client_id string
+}
+
+func (self *ExecutorTestSuite) SetupTest() {
+	self.TestSuite.SetupTest()
+
+	client_info_manager, err := services.GetClientInfoManager(self.ConfigObj)
+	assert.NoError(self.T(), err)
+
+	err = client_info_manager.Set(self.Ctx, &services.ClientInfo{
+		&actions_proto.ClientInfo{
+			ClientId: self.client_id,
+		}})
+	assert.NoError(self.T(), err)
 }
 
 // Cancelling the flow multiple times will cause a single
@@ -143,7 +157,7 @@ func (self *ExecutorTestSuite) TestCancellation() {
 	assert.Equal(self.T(), crypto_proto.VeloStatus_GENERIC_ERROR,
 		stats.FlowStats.QueryStatus[0].Status)
 	assert.Contains(self.T(), getLogMessages(received_messages),
-		"Cancelled all inflight queries")
+		"Cancelled all in-flight queries")
 }
 
 // Exceeding flow upload limit will cancel the flow
@@ -213,7 +227,7 @@ func (self *ExecutorTestSuite) TestUploadCancellation() {
 		"Upload bytes 37 exceeded limit 10 for flow")
 
 	assert.Contains(self.T(), getLogMessages(received_messages),
-		"Cancelled all inflight queries")
+		"Cancelled all in-flight queries")
 }
 
 // Exceeding row limit will cancel flow
@@ -281,8 +295,11 @@ func (self *ExecutorTestSuite) TestRowLimitCancellation() {
 		stats.FlowStats.QueryStatus[0].Status)
 	assert.Contains(self.T(), stats.FlowStats.QueryStatus[0].ErrorMessage,
 		"Rows 11 exceeded limit 10 for flow")
-	assert.Contains(self.T(), getLogMessages(received_messages),
-		"Cancelled all inflight queries")
+
+	vtesting.WaitUntil(time.Second*5, self.T(), func() bool {
+		return strings.Contains(getLogMessages(received_messages),
+			"Cancelled all in-flight queries")
+	})
 }
 
 // Test the total result row count is accurate
@@ -391,10 +408,11 @@ func (self *ExecutorTestSuite) TestLogMessages() {
 		},
 		RequestId: 1}
 
-	// collect the log messages and ensure they are all batched in one response.
+	// collect the log messages and ensure they are all batched in one
+	// response.
 	log_messages := []*crypto_proto.LogMessage{}
 
-	vtesting.WaitUntil(2*time.Second, self.T(), func() bool {
+	vtesting.WaitUntilWithError(2*time.Second, self.T(), func() bool {
 		var total_messages uint64
 		log_messages = nil
 
@@ -410,10 +428,67 @@ func (self *ExecutorTestSuite) TestLogMessages() {
 		}
 
 		return total_messages > 10
+	}, func() string {
+		utils.DumpGoroutines()
+		return string(json.MustMarshalIndent(collector.Messages()))
 	})
 
 	// Log messages should be combined into few messages.
 	assert.True(self.T(), len(log_messages) <= 2, "Too many log messages")
+}
+
+// Test the error messages are generated when logs match.
+func (self *ExecutorTestSuite) TestErrorRegexLogMessages() {
+	t := self.T()
+
+	// Max time for deadlock detection.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	config_obj := config.GetDefaultConfig()
+	executor, err := NewClientExecutor(ctx, "", config_obj)
+	require.NoError(t, err)
+
+	collector := NewMessageCollector(ctx, executor)
+
+	// Send two requests for the same flow in parallel these should
+	// generate a bunch of log messages.
+	flow_id := fmt.Sprintf("F.XXX%d", utils.GetId())
+	executor.Inbound <- &crypto_proto.VeloMessage{
+		AuthState: crypto_proto.VeloMessage_AUTHENTICATED,
+		SessionId: flow_id,
+		FlowRequest: &crypto_proto.FlowRequest{
+			// Specify a custom error regex which should trigger.
+			LogErrorRegex: "i am an error",
+			VQLClientActions: []*actions_proto.VQLCollectorArgs{{
+				Query: []*actions_proto.VQLRequest{
+					// Log 10 messages
+					{
+						Name: "LoggingArtifact",
+						VQL:  "SELECT log(message='i am an error message') FROM scope()",
+					},
+				}}},
+		},
+		RequestId: 1}
+
+	// collect the log messages and ensure they are all batched in one response.
+	messages := []*crypto_proto.VeloMessage{}
+
+	vtesting.WaitUntil(2*time.Second, self.T(), func() bool {
+		messages = nil
+
+		for _, msg := range collector.Messages() {
+			if msg.FlowStats != nil && msg.FlowStats.FlowComplete {
+				messages = append(messages, msg)
+			}
+		}
+
+		return len(messages) > 0
+	})
+
+	// This should be marked as an error.
+	error_message := messages[0].FlowStats.QueryStatus[0].ErrorMessage
+	assert.Contains(self.T(), error_message, "i am an error message")
 }
 
 // Schedule a flow in the database and return its flow id
@@ -568,7 +643,7 @@ func (self *ExecutorTestSuite) TestFlowStatsRequest() {
 	vtesting.WaitUntil(2*time.Second, self.T(), func() bool {
 		// Should be two messages - first is status of the real flow,
 		// second is a "Flow not known - maybe the client crashed?"
-		// message for the not existant flow we dont know about. This
+		// message for the non-existent flow we don't know about. This
 		// should cause the server to error out that outstanding flow.
 		return len(collector.Messages()) == 2
 	})

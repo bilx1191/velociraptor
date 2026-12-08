@@ -2,95 +2,21 @@ package repository
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 
-	"github.com/alecthomas/participle"
-	"gopkg.in/yaml.v3"
+	"github.com/alecthomas/participle/v2"
+	"www.velocidex.com/golang/velociraptor/utils/yaml"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/reformat"
-)
-
-var (
-	invalidNode = errors.New("invalidNode")
 )
 
 type mutation struct {
 	original_start_line, original_end_line int
 	replacement                            []string
 	err                                    error
-}
-
-type nodeContext struct {
-	*yaml.Node
-
-	parent *yaml.Node
-}
-
-// The yaml library emits nodes in an incosistent way which makes them
-// hard to navigate. This function reorders the nodes into a proper
-// document structure and fetches the relevant node.
-func getYamlNodes(node, parent *yaml.Node,
-	components []string, nodes *[]nodeContext) bool {
-
-	if len(components) == 0 {
-		*nodes = append(*nodes, nodeContext{
-			Node:   node,
-			parent: parent,
-		})
-		return true
-	}
-
-	next := components[0]
-	if next == "[]" {
-		if node.Tag != "!!seq" {
-			return false
-		}
-		res := false
-		for _, c := range node.Content {
-			if getYamlNodes(c, node, components[1:], nodes) {
-				res = true
-			}
-		}
-		return res
-	}
-
-	idx, err := strconv.ParseInt(next, 0, 64)
-	if err == nil {
-		// It is not a sequence
-		if node.Tag != "!!seq" ||
-			// Sequence too short
-			len(node.Content) < int(idx) {
-			return false
-		}
-
-		// Child is found - keep going to the next component
-		return getYamlNodes(node.Content[idx], node, components[1:], nodes)
-	}
-
-	// Walk a mapping
-	if node.Tag == "!!map" {
-		// should not happen
-		if len(node.Content)%2 != 0 {
-			return false
-		}
-
-		// Maps are set up in node.Content as a list of key, value.
-		for i := 0; i < len(node.Content); i += 2 {
-			key := node.Content[i].Value
-			if key == next {
-				return getYamlNodes(node.Content[i+1], node, components[1:], nodes)
-			}
-		}
-		// Didnt find it
-		return false
-	}
-
-	return false
 }
 
 var VQLPaths = []string{
@@ -101,10 +27,10 @@ var VQLPaths = []string{
 }
 
 func getAllMutations(root *yaml.Node) (res []mutation, err error) {
-	var nodes []nodeContext
+	var nodes []yaml.NodeContext
 
 	for _, p := range VQLPaths {
-		getYamlNodes(root, root, strings.Split(p, "."), &nodes)
+		yaml.GetYamlNodes(root, root, strings.Split(p, "."), &nodes)
 	}
 
 	for _, n := range nodes {
@@ -128,7 +54,7 @@ func getAllMutations(root *yaml.Node) (res []mutation, err error) {
 	return res, nil
 }
 
-func reformatNode(vql_node nodeContext) (m mutation, err error) {
+func reformatNode(vql_node yaml.NodeContext) (m mutation, err error) {
 	scope := vql_subsystem.MakeScope()
 	reformatted, err := reformat.ReFormatVQL(
 		scope, vql_node.Value, vfilter.DefaultFormatOptions)
@@ -137,7 +63,7 @@ func reformatNode(vql_node nodeContext) (m mutation, err error) {
 		message := err.Error()
 		perr, ok := err.(participle.Error)
 		if ok {
-			line = perr.Token().Pos.Line
+			line = perr.Position().Line
 			message = perr.Message()
 		}
 		// Error should be reported to the GUI
@@ -147,25 +73,25 @@ func reformatNode(vql_node nodeContext) (m mutation, err error) {
 
 	reformatted = strings.TrimSpace(reformatted)
 
-	lines := []string{}
-	for _, l := range strings.Split(reformatted, "\n") {
-		lines = append(lines, l)
-	}
+	lines := append([]string{}, strings.Split(reformatted, "\n")...)
 
 	// Indent this block to the start of the previous block
 	indented := []string{}
-	ind := strings.Repeat(" ", vql_node.parent.Column+2)
+	ind := strings.Repeat(" ", vql_node.Parent.Column+1)
 	for _, l := range lines {
 		indented = append(indented, ind+l)
 	}
 
-	indented = append(indented, "")
+	// Check if node style is chomping (no final new line)
+	length := len(strings.Split(vql_node.Value, "\n"))
+	if strings.HasSuffix(vql_node.Value, "\n") {
+		length--
+	}
 
 	return mutation{
 		original_start_line: vql_node.Line,
-		original_end_line: vql_node.Line +
-			len(strings.Split(vql_node.Value, "\n")) - 1,
-		replacement: indented,
+		original_end_line:   vql_node.Line + length,
+		replacement:         indented,
 	}, nil
 }
 
@@ -179,6 +105,10 @@ func applyMutations(text string, mu []mutation) (string, error) {
 	current_mu_idx := 0
 
 	for i := 0; i < len(lines); {
+		if current_mu.err != nil {
+			return text, current_mu.err
+		}
+
 		if i < current_mu.original_start_line {
 			result = append(result, lines[i])
 			i++
@@ -187,10 +117,15 @@ func applyMutations(text string, mu []mutation) (string, error) {
 
 		if i == current_mu.original_start_line {
 			result = append(result, current_mu.replacement...)
+
 			i = current_mu.original_end_line
+			if current_mu.original_end_line == current_mu.original_start_line {
+				i++
+			}
+
 			if current_mu_idx+1 >= len(mu) {
 				// No more mutations, just copy the rest and return
-				result = append(result, lines[i+1:]...)
+				result = append(result, lines[i:]...)
 				return strings.Join(result, "\n"), nil
 			}
 			current_mu_idx++

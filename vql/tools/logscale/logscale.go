@@ -21,11 +21,13 @@ import (
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/file_store/directory"
 	"www.velocidex.com/golang/velociraptor/json"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/velociraptor/vql/functions"
 	"www.velocidex.com/golang/velociraptor/vql/networking"
+	"www.velocidex.com/golang/velociraptor/vtesting"
 	vfilter "www.velocidex.com/golang/vfilter"
 )
 
@@ -35,13 +37,10 @@ var (
 	defaultHttpClientTimeoutDuration = time.Duration(10) * time.Second
 	defaultNWorkers                  = 1
 	defaultMaxRetries                = 7200 // ~2h more or less
-	defaultStatsInterval             = time.Duration(30) * time.Second
 
 	gMaxPoll          = time.Duration(60) * time.Second
-	gMaxPollDev       = 30
 	gNextId     int64 = 0
-
-	apiEndpoint = "/v1/ingest/humio-structured"
+	apiEndpoint       = "/v1/ingest/humio-structured"
 )
 
 type errInvalidArgument struct {
@@ -78,7 +77,6 @@ func (err errMaxRetriesExceeded) Timeout() bool {
 var errQueueOpened = errors.New("Cannot modify parameters of open queue")
 
 type LogScaleQueue struct {
-	scope  vfilter.Scope
 	config *config_proto.Config
 	lock   sync.Mutex
 	cancel func()
@@ -97,7 +95,6 @@ type LogScaleQueue struct {
 	batchingTimeoutDuration   time.Duration
 	httpClientTimeoutDuration time.Duration
 	eventBatchSize            int
-	httpTimeout               int
 	debug                     bool
 	debugEventsEnabled        bool
 	debugEventsMap            map[int][]func(int)
@@ -358,7 +355,10 @@ func (self *LogScaleQueue) Open(parentCtx context.Context, scope vfilter.Scope,
 	// If we Close() it as part of the queue Close(), it will flush its queue
 	// and then cancel its own internal context, cleaning itself up.
 	ctx := context.Background()
-	self.listener, err = directory.NewListener(self.config, ctx, options.OwnerName, options)
+	self.listener, err = directory.NewListener(
+		self.config, ctx,
+		artifact_modes.QueueName(options.OwnerName),
+		options)
 	if err != nil {
 		return err
 	}
@@ -369,29 +369,6 @@ func (self *LogScaleQueue) Open(parentCtx context.Context, scope vfilter.Scope,
 	for i := 0; i < self.nWorkers; i++ {
 		self.workerWg.Add(1)
 		go self.processEvents(ctx, scope)
-	}
-
-	return nil
-}
-
-func (self *LogScaleQueue) addDebugCallback(count int, callback func(int)) error {
-	self.lock.Lock()
-	defer self.lock.Unlock()
-
-	if self.opened {
-		return errQueueOpened
-	}
-
-	if !self.debugEventsEnabled {
-		self.debugEventsMap = map[int][]func(int){}
-		self.debugEventsEnabled = true
-	}
-
-	_, ok := self.debugEventsMap[count]
-	if ok {
-		self.debugEventsMap[count] = append(self.debugEventsMap[count], callback)
-	} else {
-		self.debugEventsMap[count] = []func(int){callback}
 	}
 
 	return nil
@@ -488,9 +465,10 @@ func (self *LogScaleQueue) shouldRetryRequest(ctx context.Context, resp *http.Re
 	return retryablehttp.ErrorPropagatedRetryPolicy(ctx, resp, err)
 }
 
-func (self *LogScaleQueue) postEvents(ctx context.Context, scope vfilter.Scope,
-	rows []*ordereddict.Dict) error {
-	nRows := len(rows)
+func (self *LogScaleQueue) postEvents(
+	ctx context.Context, scope vfilter.Scope,
+	rows *vtesting.RowCollector) error {
+	nRows := rows.Len()
 	opts := vql_subsystem.EncOptsFromScope(scope)
 
 	self.Debug(scope, "posting %v events", nRows)
@@ -503,7 +481,7 @@ func (self *LogScaleQueue) postEvents(ctx context.Context, scope vfilter.Scope,
 	clock := utils.GetTime()
 
 	payloads := []*LogScalePayload{}
-	for _, row := range rows {
+	for _, row := range rows.Get() {
 		payloads = append(payloads, self.rowToPayload(ctx, scope, row))
 	}
 
@@ -524,6 +502,9 @@ func (self *LogScaleQueue) postEvents(ctx context.Context, scope vfilter.Scope,
 			atomic.AddInt64(&self.postedEvents, int64(nRows))
 			atomic.AddInt64(&self.postedBytes, int64(len(data)))
 
+			if resp != nil {
+				resp.Body.Close()
+			}
 			return nil
 		}
 
@@ -534,6 +515,7 @@ func (self *LogScaleQueue) postEvents(ctx context.Context, scope vfilter.Scope,
 			_, err = io.Copy(body, resp.Body)
 			if err != nil {
 				resp.Body.Close()
+
 				self.Log(scope, "copy of response failed: %v, %v", resp.Status, err)
 				return err
 			}
@@ -558,12 +540,19 @@ func (self *LogScaleQueue) postEvents(ctx context.Context, scope vfilter.Scope,
 				retries, wait)
 
 			clock.Sleep(wait)
+			if resp != nil {
+				resp.Body.Close()
+			}
 			continue
 		}
 
 		atomic.AddInt64(&self.failedEvents, int64(nRows))
 		if errors.Is(err, context.Canceled) {
 			self.Log(scope, "Failed to POST %v events while queue is closing.  Dropping remaining events.", nRows)
+			if resp != nil {
+				resp.Body.Close()
+			}
+
 			return err
 		}
 
@@ -572,6 +561,10 @@ func (self *LogScaleQueue) postEvents(ctx context.Context, scope vfilter.Scope,
 		}
 
 		self.Log(scope, "Failed to post events, lost %v events: %v", nRows, err)
+		if resp != nil {
+			resp.Body.Close()
+		}
+
 		return err
 	}
 }
@@ -587,14 +580,16 @@ func (self *LogScaleQueue) debugEvents(count int) {
 }
 
 func (self *LogScaleQueue) processEvents(ctx context.Context, scope vfilter.Scope) {
-	postData := []*ordereddict.Dict{}
+	var postData vtesting.RowCollector
 	eventCount := 0
 	dropEvents := false
 	totalEventCount := 0
 
 	defer self.workerWg.Done()
 	defer self.Debug(scope, "worker exited")
-	defer func() { self.postEvents(ctx, scope, postData) }()
+	defer func() {
+		_ = self.postEvents(ctx, scope, &postData)
+	}()
 
 	self.Debug(scope, "worker started")
 
@@ -604,7 +599,7 @@ func (self *LogScaleQueue) processEvents(ctx context.Context, scope vfilter.Scop
 		postEvents := false
 
 		// We don't watch the context because we need to clear the queue first.
-		// The context cancelation will close the listener, which will close
+		// The context cancellation will close the listener, which will close
 		// the output channel once the queue is flushed.
 		select {
 		case <-clock.After(self.batchingTimeoutDuration):
@@ -628,11 +623,11 @@ func (self *LogScaleQueue) processEvents(ctx context.Context, scope vfilter.Scop
 				continue
 			}
 
-			postData = append(postData, row)
+			postData.Push(row)
 			eventCount += 1
 			totalEventCount += 1
 
-			self.Debug(scope, "dequeued event/2 %v %v", totalEventCount, len(postData))
+			self.Debug(scope, "dequeued event/2 %v %v", totalEventCount, postData.Len())
 			if eventCount >= self.eventBatchSize {
 				postEvents = true
 			}
@@ -643,12 +638,12 @@ func (self *LogScaleQueue) processEvents(ctx context.Context, scope vfilter.Scop
 			// if the server is down or the network is disrupted.  This is why
 			// we use a ring buffer to queue.  There are cases in which a failure
 			// is permanent. Those will be logged and events dropped.
-			err := self.postEvents(ctx, scope, postData)
+			err := self.postEvents(ctx, scope, &postData)
 			if err != nil {
 				dropEvents = ctx.Err() != nil
 			}
 
-			postData = []*ordereddict.Dict{}
+			postData.Reset()
 			eventCount = 0
 		}
 	}

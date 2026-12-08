@@ -37,66 +37,16 @@ import (
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/datastore"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
+	"www.velocidex.com/golang/velociraptor/file_store/locker"
+	"www.velocidex.com/golang/velociraptor/file_store/path_specs"
 	logging "www.velocidex.com/golang/velociraptor/logging"
+	"www.velocidex.com/golang/velociraptor/third_party/cache"
 	"www.velocidex.com/golang/velociraptor/utils"
 )
 
-const (
-	// On windows all file paths must be prefixed by this to
-	// support long paths.
-	WINDOWS_LFN_PREFIX = "\\\\?\\"
-)
-
-type DirectoryFileWriter struct {
-	Fd         *os.File
-	completion func()
-}
-
-func (self *DirectoryFileWriter) Size() (int64, error) {
-	return self.Fd.Seek(0, os.SEEK_END)
-}
-
-func (self *DirectoryFileWriter) Update(data []byte, offset int64) error {
-	_, err := self.Fd.Seek(offset, os.SEEK_SET)
-	if err != nil {
-		return err
-	}
-
-	_, err = self.Fd.Write(data)
-	return err
-}
-
-func (self *DirectoryFileWriter) Write(data []byte) (int, error) {
-
-	defer api.InstrumentWithDelay("write", "DirectoryFileWriter", nil)()
-
-	_, err := self.Fd.Seek(0, os.SEEK_END)
-	if err != nil {
-		return 0, err
-	}
-
-	return self.Fd.Write(data)
-}
-
-func (self *DirectoryFileWriter) Truncate() error {
-	return self.Fd.Truncate(0)
-}
-
-func (self *DirectoryFileWriter) Flush() error { return nil }
-
-func (self *DirectoryFileWriter) Close() error {
-	err := self.Fd.Close()
-
-	// DirectoryFileWriter is synchronous... complete on Close()
-	if self.completion != nil &&
-		!utils.CompareFuncs(self.completion, utils.SyncCompleter) {
-		self.completion()
-	}
-	return err
-}
-
 type DirectoryFileStore struct {
 	config_obj *config_proto.Config
+	Locker     *locker.PathLocker
 	db         datastore.DataStore
 }
 
@@ -107,6 +57,7 @@ func NewDirectoryFileStore(config_obj *config_proto.Config) *DirectoryFileStore 
 	}
 	return &DirectoryFileStore{
 		config_obj: config_obj,
+		Locker:     locker.NewPathLocker(),
 		db:         db,
 	}
 }
@@ -142,6 +93,8 @@ func (self *DirectoryFileStore) ListDirectory(dirname api.FSPathSpec) (
 		return nil, err
 	}
 
+	untyped := path_specs.IsComponentUntyped(dirname.Components())
+
 	var result []api.FileInfo
 	for _, fileinfo := range files {
 		// Each file from the filesystem will be potentially
@@ -153,22 +106,39 @@ func (self *DirectoryFileStore) ListDirectory(dirname api.FSPathSpec) (
 			continue
 		}
 
+		// Name may be compressed
+		name = datastore.UncompressComponent(
+			self.db, self.config_obj, name)
+
 		var name_type api.PathType
 		if fileinfo.IsDir() {
-			name_type = api.PATH_TYPE_DATASTORE_DIRECTORY
+			name_type = api.PATH_TYPE_FILESTORE_DIRECTORY
+
+		} else if untyped {
+			name_type = api.PATH_TYPE_FILESTORE_ANY
+
 		} else {
 			name_type, name = api.GetFileStorePathTypeFromExtension(name)
 		}
-		result = append(result, file_store_file_info.NewFileStoreFileInfo(
-			self.config_obj,
-			dirname.AddUnsafeChild(
-				datastore.UncompressComponent(
-					self.db, self.config_obj, name)).
-				SetType(name_type),
-			fileinfo))
+
+		result = append(result,
+			file_store_file_info.NewFileStoreFileInfo(self.config_obj,
+				dirname.AddUnsafeChild(name).SetType(name_type),
+				fileinfo))
 	}
 
 	return result, nil
+}
+
+func isPathCompressible(path api.FSPathSpec) bool {
+	switch path.Type() {
+	case api.PATH_TYPE_FILESTORE_CHUNK_INDEX,
+		api.PATH_TYPE_FILESTORE_JSON_INDEX,
+		api.PATH_TYPE_FILESTORE_SPARSE_IDX:
+		return false
+	default:
+		return true
+	}
 }
 
 func (self *DirectoryFileStore) ReadFile(
@@ -178,13 +148,44 @@ func (self *DirectoryFileStore) ReadFile(
 
 	defer api.InstrumentWithDelay("open_read", "DirectoryFileStore", filename)()
 
+	err := checkPath(file_path)
+	if err != nil {
+		return nil, err
+	}
+
 	file, err := os.Open(file_path)
 	if err != nil {
 		return nil, errors.Wrap(err, 0)
 	}
-	return &api.FileAdapter{
+	reader := &api.FileAdapter{
 		File:      file,
 		PathSpec_: filename,
+	}
+
+	if !isPathCompressible(filename) {
+		return reader, nil
+	}
+
+	chunk_file_path := datastore.AsFilestoreFilename(
+		self.db, self.config_obj, filename.
+			SetType(api.PATH_TYPE_FILESTORE_CHUNK_INDEX))
+
+	err = checkPath(chunk_file_path)
+	if err != nil {
+		return nil, err
+	}
+
+	chunk_fd, err := os.Open(chunk_file_path)
+	if err != nil {
+		return reader, nil
+	}
+
+	return &CompressedDirectoryReader{
+		chunkIndex: api.NewChunkIndex(&api.FileAdapter{
+			File: chunk_fd,
+		}),
+		reader:     reader,
+		chunkCache: cache.NewLRUCache(10),
 	}, nil
 }
 
@@ -193,15 +194,26 @@ func (self *DirectoryFileStore) StatFile(
 
 	defer api.Instrument("stat", "DirectoryFileStore", filename)()
 
+	// First check if the file is compressed.
+	chunk_file_path := datastore.AsFilestoreFilename(
+		self.db, self.config_obj, filename.
+			SetType(api.PATH_TYPE_FILESTORE_CHUNK_INDEX))
+
+	err := checkPath(chunk_file_path)
+	if err != nil {
+		return nil, err
+	}
+
 	file_path := datastore.AsFilestoreFilename(
 		self.db, self.config_obj, filename)
-	file, err := os.Stat(file_path)
+
+	file_stat, err := os.Stat(file_path)
 	if err != nil {
 		return nil, err
 	}
 
 	return file_store_file_info.NewFileStoreFileInfo(
-		self.config_obj, filename, file), nil
+		self.config_obj, filename, file_stat), nil
 }
 
 func (self *DirectoryFileStore) WriteFile(
@@ -214,7 +226,18 @@ func (self *DirectoryFileStore) WriteFileWithCompletion(
 
 	defer api.InstrumentWithDelay("open_write", "DirectoryFileStore", filename)()
 
-	err := datastore.MkdirAll(self.db, self.config_obj, filename.Dir())
+	// Serialized writes to the filesystem to ensure files are not
+	// corrupted.
+	locker := self.Locker.GetHandle(filename)
+	defer locker.Close()
+
+	// Writes are only possible when the datastore is healthy.
+	err := self.db.Healthy()
+	if err != nil {
+		return nil, err
+	}
+
+	err = datastore.MkdirAll(self.db, self.config_obj, filename.Dir())
 	if err != nil {
 		logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
 		logger.Error("Can not create dir: %v", err)
@@ -222,7 +245,12 @@ func (self *DirectoryFileStore) WriteFileWithCompletion(
 	}
 
 	file_path := datastore.AsFilestoreFilename(self.db, self.config_obj, filename)
-	file, err := os.OpenFile(file_path, os.O_RDWR|os.O_CREATE, 0700)
+	err = checkPath(file_path)
+	if err != nil {
+		return nil, err
+	}
+
+	file, err := os.OpenFile(file_path, os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
 		logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
 		logger.Error("Unable to open file %v: %v", file_path, err)
@@ -230,10 +258,37 @@ func (self *DirectoryFileStore) WriteFileWithCompletion(
 		return nil, errors.Wrap(err, 0)
 	}
 
-	return &DirectoryFileWriter{
+	var chunk_fd *os.File
+
+	if isPathCompressible(filename) {
+		chunk_file_path := datastore.AsFilestoreFilename(
+			self.db, self.config_obj, filename.
+				SetType(api.PATH_TYPE_FILESTORE_CHUNK_INDEX))
+
+		err = checkPath(chunk_file_path)
+		if err != nil {
+			return nil, err
+		}
+
+		// If the index exists, we open it for append mode. If the
+		// index does not exist, then we wait to create it on the
+		// first call to WriteCompressed()
+		chunk_fd, err = os.OpenFile(chunk_file_path, os.O_RDWR, 0600)
+		if errors.Is(err, os.ErrNotExist) {
+			// Delay chunk writer until first call to WriteCompressed()
+			chunk_fd = nil
+		}
+	}
+
+	return locker.WrapWriter(&DirectoryFileWriter{
 		Fd:         file,
+		ChunkFd:    chunk_fd,
+		path:       filename,
+		db:         self.db,
+		config_obj: self.config_obj,
+
 		completion: completion,
-	}, nil
+	}), nil
 }
 
 func (self *DirectoryFileStore) Delete(filename api.FSPathSpec) error {

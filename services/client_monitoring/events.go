@@ -8,8 +8,10 @@ import (
 
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/result_sets"
 	"www.velocidex.com/golang/velociraptor/services"
@@ -32,11 +34,15 @@ func listAvailableEventTimestamps(
 	in *api_proto.ListAvailableEventResultsRequest) (
 	*api_proto.ListAvailableEventResultsResponse, error) {
 
-	path_manager, err := artifacts.NewArtifactPathManager(ctx,
-		config_obj, in.ClientId, "", in.Artifact)
-	if err != nil {
-		return nil, err
+	// Allow deleting events from artifacts that are no longer
+	// registered.
+	mode := artifact_modes.MODE_CLIENT_EVENT
+	if in.ClientId == constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
+		mode = artifact_modes.MODE_SERVER_EVENT
 	}
+
+	path_manager := artifacts.NewArtifactPathManagerWithMode(
+		config_obj, in.ClientId, "", in.Artifact, mode)
 
 	result := &api_proto.ListAvailableEventResultsResponse{
 		Logs: []*api_proto.AvailableEvent{
@@ -47,10 +53,18 @@ func listAvailableEventTimestamps(
 	}
 
 	timestamps, err := listAvailableEventTimestampFiles(ctx, config_obj, path_manager)
+	if err != nil {
+		return nil, err
+	}
+
 	result.Logs[0].RowTimestamps = timestamps
 
 	timestamps, err = listAvailableEventTimestampFiles(
 		ctx, config_obj, path_manager.Logs())
+	if err != nil {
+		return nil, err
+	}
+
 	result.Logs[0].LogTimestamps = timestamps
 
 	return result, nil
@@ -79,23 +93,18 @@ func listAvailableEventArtifacts(
 	in *api_proto.ListAvailableEventResultsRequest) (
 	*api_proto.ListAvailableEventResultsResponse, error) {
 
-	// Figure out where all the monitoring artifacts logs are
-	// stored by looking at some examples.
-	exemplar := "Generic.Client.Stats"
-	if in.ClientId == "" || in.ClientId == "server" {
-		exemplar = "Server.Monitor.Health"
+	mode := artifact_modes.MODE_CLIENT_EVENT
+	if in.ClientId == constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
+		mode = artifact_modes.MODE_SERVER_EVENT
 	}
 
-	path_manager, err := artifacts.NewArtifactPathManager(ctx,
-		config_obj, in.ClientId, "", exemplar)
-	if err != nil {
-		return nil, err
-	}
+	path_manager := artifacts.NewArtifactPathManagerWithMode(
+		config_obj, in.ClientId, "", "XXX", mode)
 
 	// getAllArtifacts analyses the path name from disk and adds
 	// to the events list.
 	seen := make(map[string]*api_proto.AvailableEvent)
-	err = getAllArtifacts(ctx, config_obj, path_manager.GetRootPath(), seen)
+	err := getAllArtifacts(ctx, config_obj, path_manager.GetRootPath(), seen)
 	if err != nil {
 		return nil, err
 	}
@@ -138,11 +147,10 @@ func getAllArtifacts(
 
 	return api.Walk(file_store_factory, log_path,
 		func(full_path api.FSPathSpec, info os.FileInfo) error {
-			// Walking the events directory will give us
-			// all the day json files. Each day json file
-			// is contained in a directory structure which
-			// reflects the name of the artifact, for
-			// example:
+			// Walking the events directory will give us all the day
+			// json files. Each day json file is contained in a
+			// directory structure which reflects the name of the
+			// artifact, for example:
 
 			// <log_path>/Server.Monitor.Health/Prometheus/2021-08-01.json
 			// Corresponds to the artifact Server.Monitor.Health/Prometheus
@@ -161,12 +169,11 @@ func getAllArtifacts(
 				}
 
 				artifact_name := strings.Join(relative_path, "/")
-				event, pres := seen[artifact_name]
+				_, pres = seen[artifact_name]
 				if !pres {
-					event = &api_proto.AvailableEvent{
+					seen[artifact_name] = &api_proto.AvailableEvent{
 						Artifact: artifact_name,
 					}
-					seen[artifact_name] = event
 				}
 			}
 			return nil

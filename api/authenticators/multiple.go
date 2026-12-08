@@ -9,6 +9,7 @@ import (
 	api_utils "www.velocidex.com/golang/velociraptor/api/utils"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/gui/velociraptor"
+	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/services"
 )
 
@@ -42,12 +43,17 @@ func (self *MultiAuthenticator) reject_with_username(
 
 	// Log into the audit log.
 	if username != "" {
-		services.LogAudit(r.Context(),
+		err := services.LogAudit(r.Context(),
 			self.config_obj, username, "User rejected by GUI",
 			ordereddict.NewDict().
 				Set("remote", r.RemoteAddr).
 				Set("method", r.Method).
 				Set("err", err.Error()))
+		if err != nil {
+			logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
+			logger.Error("<red>MultiAuthenticator</> reject_with_username %v %v",
+				username, r.RemoteAddr)
+		}
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -84,54 +90,27 @@ func (self *MultiAuthenticator) AuthRedirectTemplate() string {
 }
 
 func NewMultiAuthenticator(
+	ctx *HTTPClientContext,
 	config_obj *config_proto.Config,
 	auth_config *config_proto.Authenticator) (Authenticator, error) {
 	result := &MultiAuthenticator{
 		config_obj: config_obj,
 	}
 	for _, authenticator_config := range auth_config.SubAuthenticators {
-		auth, err := getAuthenticatorByType(config_obj, authenticator_config)
+		auth, err := getAuthenticatorByType(
+			ctx, config_obj, authenticator_config)
 		if err != nil {
 			return nil, err
 		}
 
 		// Only accept supported sub types.
 		switch t := auth.(type) {
-		case *GitHubAuthenticator:
-			result.delegate_info = append(result.delegate_info,
-				velociraptor.AuthenticatorInfo{
-					LoginURL:     t.LoginURL(),
-					ProviderName: "Github",
-				})
-
-		case *GoogleAuthenticator:
-			result.delegate_info = append(result.delegate_info,
-				velociraptor.AuthenticatorInfo{
-					LoginURL:     t.LoginURL(),
-					ProviderName: `Google`,
-				})
-
-		case *AzureAuthenticator:
-			result.delegate_info = append(result.delegate_info,
-				velociraptor.AuthenticatorInfo{
-					LoginURL:     t.LoginURL(),
-					ProviderName: `Microsoft`,
-				})
-
 		case *OidcAuthenticator:
 			result.delegate_info = append(result.delegate_info,
 				velociraptor.AuthenticatorInfo{
-					LoginURL:       t.LoginURL(),
-					ProviderName:   t.authenticator.OidcName,
-					ProviderAvatar: t.authenticator.Avatar,
-				})
-
-		case *OidcAuthenticatorCognito:
-			result.delegate_info = append(result.delegate_info,
-				velociraptor.AuthenticatorInfo{
-					LoginURL:       t.LoginURL(),
-					ProviderName:   t.authenticator.OidcName,
-					ProviderAvatar: t.authenticator.Avatar,
+					LoginURL:       t.router.LoginURL(),
+					ProviderName:   t.router.Name(),
+					ProviderAvatar: t.router.Avatar(),
 				})
 
 		default:

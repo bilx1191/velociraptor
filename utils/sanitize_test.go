@@ -9,7 +9,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/vtesting/goldie"
 )
 
-// Sanitized strings should be prefectly reversible.
+// Sanitized strings should be perfectly reversible.
 func TestSanitize(t *testing.T) {
 	golden := ordereddict.NewDict()
 	for _, name := range []string{
@@ -26,6 +26,8 @@ func TestSanitize(t *testing.T) {
 
 		// Windows can not represent a name with a trailing .
 		"foo.",
+
+		"../../foo.",
 	} {
 		sanitized := SanitizeString(name)
 		unsanitized := UnsanitizeComponent(sanitized)
@@ -64,4 +66,28 @@ func TestSanitizeForZip(t *testing.T) {
 		golden.Set(name, sanitized)
 	}
 	goldie.Assert(t, "TestSanitizeForZip", json.MustMarshalIndent(golden))
+}
+
+func TestValidateArtifactName(t *testing.T) {
+	golden := ordereddict.NewDict()
+	for _, name := range []string{
+		"Foo.Bar.Baz",
+		"Foo Bar[ Bar",
+		"Foo/Bar/Baz",
+		"4E23",
+		"E23.23",
+		"Foo3/Boo4",
+		"Foo3.Boo4",
+		"Server.Monitor.Health/Prometheus",
+	} {
+		err_str := "OK"
+		err := ValidateArtifactNameAndSource(name)
+		if err != nil {
+			err_str = err.Error()
+		}
+
+		golden.Set(name, err_str)
+	}
+	goldie.Assert(t, "TestValidateArtifactName",
+		json.MustMarshalIndent(golden))
 }

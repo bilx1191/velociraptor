@@ -31,6 +31,8 @@ import (
 	"www.velocidex.com/golang/velociraptor/file_store/test_utils"
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
 	"www.velocidex.com/golang/velociraptor/logging"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
+	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/responder"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/services/launcher"
@@ -40,7 +42,9 @@ import (
 	"www.velocidex.com/golang/vfilter"
 
 	"www.velocidex.com/golang/velociraptor/vql/acl_managers"
+
 	_ "www.velocidex.com/golang/velociraptor/vql/common"
+	_ "www.velocidex.com/golang/velociraptor/vql/tools"
 )
 
 // The test artifact plugin: This is the gateway to calling other
@@ -92,29 +96,33 @@ func (self *PluginTestSuite) TestArtifactsSyntax() {
 				fmt.Printf("Error with %v: %v\n", artifact_name, err)
 			}
 			assert.True(self.T(), len(state.Errors) == 0)
+
+			// The verifier reports these as warnings, but built in
+			// artifacts should be warning free. Where the diagnostic
+			// is a false positive, or fixing it would change the
+			// artifact's output, suppress it with a `linter:` comment
+			// (e.g. `// linter: symbol_mask_warn:url`).
+			for _, warning := range state.Warnings {
+				fmt.Printf("Warning with %v: %v\n", artifact_name, warning)
+				assert.Fail(self.T(), warning.Error(),
+					"Artifact %v has verifier warnings: fix them or add a `linter:` suppression to the VQL",
+					artifact_name)
+			}
 		}
 	}
-}
 
-var (
-	artifact_definitions = []string{`
-name: Test1
-sources:
-- query: SELECT * FROM Artifact.Test1.Foobar()
-`, `
-name: Test1.Foobar
-sources:
-- query: SELECT * FROM info()
-`, `
-name: Category.Test1
-sources:
-- query: SELECT * FROM Artifact.Test1.Foobar()
-`, `
-name: Category.Test2
-sources:
-- query: SELECT * FROM info()
-`}
-)
+	// Test that the artifacts match the well known queues
+	for _, wk := range artifacts.WELL_KNOWN_QUEUES {
+		artifact, pres := repository.Get(self.Ctx, ConfigObj, wk.ArtifactName)
+		assert.True(self.T(), pres, "Well Known Artifact %v not found",
+			wk.ArtifactName)
+
+		mode := artifact_modes.ModeNameToMode(artifact.Type)
+		assert.Equal(self.T(), mode, wk.ArtifactType,
+			"Well Known artifact %v has the wrong mode: %v vs %v",
+			wk.ArtifactName, mode.String(), wk.ArtifactType.String())
+	}
+}
 
 var (
 	artifact_definitions_precondition = []string{`

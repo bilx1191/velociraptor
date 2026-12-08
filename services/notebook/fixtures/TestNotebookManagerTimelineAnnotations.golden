@@ -5,21 +5,19 @@
   "artifacts": [
    "Notebooks.Default"
   ],
-  "parameters": [
-   {
-    "name": "ArtifactName",
-    "default": "Notebooks.Default",
-    "description": "Name of the artifact this notebook came from."
-   }
-  ],
   "requests": [
    {
     "query_id": 1,
     "total_queries": 1,
     "env": [
      {
-      "key": "ArtifactName",
-      "value": "Notebooks.Default"
+      "key": "ColumnTypes",
+      "value": "{}"
+     }
+    ],
+    "Query": [
+     {
+      "VQL": "LET ColumnTypes \u003c= parse_json(data=ColumnTypes)"
      }
     ],
     "max_row": 1000
@@ -28,7 +26,8 @@
   "created_time": 1715775587,
   "cell_metadata": [
    {
-    "timestamp": 1715775587000000000,
+    "summary": "Welcome to Velociraptor notebooks!",
+    "timestamp": 1715775587,
     "type": "markdown",
     "available_versions": [
     ]
@@ -41,21 +40,19 @@
   "artifacts": [
    "Notebooks.Default"
   ],
-  "parameters": [
-   {
-    "name": "ArtifactName",
-    "default": "Notebooks.Default",
-    "description": "Name of the artifact this notebook came from."
-   }
-  ],
   "requests": [
    {
     "query_id": 1,
     "total_queries": 1,
     "env": [
      {
-      "key": "ArtifactName",
-      "value": "Notebooks.Default"
+      "key": "ColumnTypes",
+      "value": "{}"
+     }
+    ],
+    "Query": [
+     {
+      "VQL": "LET ColumnTypes \u003c= parse_json(data=ColumnTypes)"
      }
     ],
     "max_row": 1000
@@ -64,7 +61,8 @@
   "created_time": 1715775587,
   "cell_metadata": [
    {
-    "timestamp": 1715775587000000000,
+    "summary": "Welcome to Velociraptor notebooks!",
+    "timestamp": 1715775587,
     "type": "markdown",
     "available_versions": [
     ]
@@ -86,17 +84,6 @@
    "Notes": "Foo is suspicious at being Bar!",
    "_AnnotatedBy": "admin",
    "_AnnotationID": "TdAAAAAAAAA=",
-   "_Source": "Annotation"
-  },
-  {
-   "Timestamp": "2024-05-15T12:36:27Z",
-   "Message": "Original Event Message 2",
-   "Description": "",
-   "OriginalEventField": "Extra field 2",
-   "Foo": "Older Bar 2",
-   "Notes": "Updated First Annotation - all other fields remain",
-   "_AnnotatedBy": "admin",
-   "_AnnotationID": "TtAAAAAAAAA=",
    "_Source": "Annotation"
   }
  ],
@@ -138,18 +125,29 @@
    ]
   }
  ],
- "First Event Updated": {
-  "Timestamp": "2024-05-15T12:36:27Z",
+ "First Event to update": {
+  "Timestamp": "2024-03-30T05:13:07Z",
   "Message": "Original Event Message 2",
   "Description": "",
   "OriginalEventField": "Extra field 2",
   "Foo": "Older Bar 2",
-  "_Source": "Annotation",
-  "Notes": "Updated First Annotation - all other fields remain",
-  "_AnnotatedBy": "admin",
-  "_AnnotationID": "TtAAAAAAAAA="
+  "Notes": "An Earlier Foo is suspicious at being Older Bar!",
+  "_AnnotatedBy": "mike",
+  "_AnnotationID": "TtAAAAAAAAA=",
+  "_Source": "Annotation"
  },
  "Updated Annotations": [
+  {
+   "Timestamp": "2024-03-30T05:13:07Z",
+   "Message": "Original Event Message 2",
+   "Description": "",
+   "OriginalEventField": "Extra field 2",
+   "Foo": "Older Bar 2",
+   "Notes": "Updated First Annotation - all other fields remain",
+   "_AnnotatedBy": "admin",
+   "_AnnotationID": "TtAAAAAAAAA=",
+   "_Source": "Annotation"
+  },
   {
    "Timestamp": "2024-05-15T12:19:47Z",
    "Message": "Original Event Message 1",
@@ -159,17 +157,6 @@
    "Notes": "Foo is suspicious at being Bar!",
    "_AnnotatedBy": "admin",
    "_AnnotationID": "TdAAAAAAAAA=",
-   "_Source": "Annotation"
-  },
-  {
-   "Timestamp": "2024-05-15T12:36:27Z",
-   "Message": "Original Event Message 2",
-   "Description": "",
-   "OriginalEventField": "Extra field 2",
-   "Foo": "Older Bar 2",
-   "Notes": "Updated First Annotation - all other fields remain",
-   "_AnnotatedBy": "admin",
-   "_AnnotationID": "TtAAAAAAAAA=",
    "_Source": "Annotation"
   }
  ]

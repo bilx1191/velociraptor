@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/url"
-	"os"
 	"sync/atomic"
 
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
@@ -17,7 +16,7 @@ import (
 // frontends to spread the load between them.
 
 var (
-	FrontendIsMaster          = fmt.Errorf("FrontendIsMaster: %w", os.ErrNotExist)
+	FrontendIsMaster          = fmt.Errorf("FrontendIsMaster: %w", utils.NotFoundError)
 	NotRunningInFrontendError = utils.Wrap(utils.InvalidConfigError,
 		"Command not available when running without a frontend service. To perform administrative tasks on the command line, connect to the server using the API https://docs.velociraptor.app/docs/server_automation/server_api/")
 
@@ -50,6 +49,13 @@ type FrontendManager interface {
 
 	// The URL to the App.html itself
 	GetPublicUrl(config_obj *config_proto.Config) (res *url.URL, err error)
+
+	// Housekeeping threads are rate limited to maintain server
+	// stability.
+	ChargeHouseKeepingOp(ctx context.Context)
+
+	// Blocks until a housekeep slot is available.
+	GetHousekeepSlot(ctx context.Context) (func(), error)
 }
 
 // Are we running on the master node?
@@ -58,6 +64,10 @@ func IsMaster(config_obj *config_proto.Config) bool {
 		return !config_obj.Frontend.IsMinion
 	}
 	return true
+}
+
+func IsClient(config_obj *config_proto.Config) bool {
+	return config_obj.Frontend == nil
 }
 
 func IsMinion(config_obj *config_proto.Config) bool {
@@ -104,4 +114,31 @@ func GetNodeName(frontend_config *config_proto.FrontendConfig) string {
 	}
 	return fmt.Sprintf("%s-%d", frontend_config.Hostname,
 		frontend_config.BindPort)
+}
+
+// Housekeeping threads are rate limited to maintain server
+// stability.
+func ChargeHouseKeepingOp(
+	ctx context.Context,
+	config_obj *config_proto.Config) {
+	frontend_service, _ := GetFrontendManager(config_obj)
+	if frontend_service != nil {
+		frontend_service.ChargeHouseKeepingOp(ctx)
+	}
+}
+
+// Blocks until a housekeep slot is available.
+func GetHousekeepSlot(
+	ctx context.Context,
+	config_obj *config_proto.Config) (func(), error) {
+	frontend_service, err := GetFrontendManager(config_obj)
+	if err != nil {
+		return nil, err
+	}
+
+	if frontend_service != nil {
+		return frontend_service.GetHousekeepSlot(ctx)
+	}
+
+	return func() {}, nil
 }

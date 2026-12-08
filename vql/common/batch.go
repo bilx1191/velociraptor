@@ -28,7 +28,7 @@ func (self BatchPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("batch", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "batch", args)()
 
 		arg := &BatchPluginArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -115,9 +115,11 @@ func (self BatchPlugin) Call(
 
 func (self BatchPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:    "batch",
-		Doc:     "Batches query rows into multiple arrays.",
-		ArgType: type_map.AddType(scope, &BatchPluginArgs{}),
+		Name:     "batch",
+		Doc:      "Batches query rows into multiple arrays.",
+		ArgType:  type_map.AddType(scope, &BatchPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		Version:  2,
 	}
 }
 

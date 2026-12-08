@@ -3,7 +3,6 @@ package memory
 import (
 	"encoding/hex"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"runtime"
@@ -15,6 +14,7 @@ import (
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/datastore"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
+	"www.velocidex.com/golang/velociraptor/file_store/locker"
 	"www.velocidex.com/golang/velociraptor/file_store/path_specs"
 	"www.velocidex.com/golang/velociraptor/utils"
 	"www.velocidex.com/golang/velociraptor/vtesting"
@@ -45,6 +45,7 @@ func NewMemoryFileStore(config_obj *config_proto.Config) *MemoryFileStore {
 		Test_memory_file_store = &MemoryFileStore{
 			Data:       ordereddict.NewDict(),
 			Paths:      ordereddict.NewDict(),
+			Locker:     locker.NewPathLocker(),
 			db:         db,
 			config_obj: config_obj,
 		}
@@ -60,182 +61,6 @@ func NewMemoryFileStore(config_obj *config_proto.Config) *MemoryFileStore {
 	return Test_memory_file_store
 }
 
-type MemoryReader struct {
-	pathSpec_ api.FSPathSpec
-	filename  string
-	offset    int
-	closed    bool
-
-	memory_file_store *MemoryFileStore
-}
-
-func (self *MemoryReader) Read(buf []byte) (int, error) {
-	defer api.InstrumentWithDelay("read", "MemoryReader", nil)()
-
-	fs_buf, pres := self.memory_file_store.Get(self.filename)
-	if !pres {
-		return 0, os.ErrNotExist
-	}
-
-	if self.offset >= len(fs_buf) {
-		return 0, io.EOF
-	}
-
-	to_read := len(buf)
-	if self.offset+to_read > len(fs_buf) {
-		to_read = len(fs_buf) - self.offset
-	}
-
-	for i := 0; i < to_read; i++ {
-		buf[i] = fs_buf[self.offset+i]
-	}
-	self.offset += to_read
-	return to_read, nil
-}
-
-func (self *MemoryReader) Seek(offset int64, whence int) (int64, error) {
-	switch whence {
-	case os.SEEK_SET:
-		self.offset = int(offset)
-	case os.SEEK_CUR:
-		offset += int64(self.offset)
-	case os.SEEK_END:
-		buff, ok := self.memory_file_store.Get(self.filename)
-		if !ok {
-			return 0, io.EOF
-		}
-		offset += int64(len(buff))
-	}
-	return offset, nil
-}
-
-func (self *MemoryReader) Close() error {
-	if self.closed {
-		panic("MemoryReader already closed")
-	}
-	self.closed = true
-	return nil
-}
-
-func (self *MemoryReader) Stat() (api.FileInfo, error) {
-	defer api.InstrumentWithDelay("stat", "MemoryReader", nil)()
-
-	fs_buf, pres := self.memory_file_store.Get(self.filename)
-	if !pres {
-		return nil, os.ErrNotExist
-	}
-
-	return vtesting.MockFileInfo{
-		Name_:     self.pathSpec_.Base(),
-		PathSpec_: self.pathSpec_,
-		FullPath_: self.filename,
-		Size_:     int64(len(fs_buf)),
-	}, nil
-}
-
-type MemoryWriter struct {
-	buf               []byte
-	memory_file_store *MemoryFileStore
-	filename          string
-	closed            bool
-	completion        func()
-}
-
-func (self *MemoryWriter) Size() (int64, error) {
-	self.memory_file_store.mu.Lock()
-	defer self.memory_file_store.mu.Unlock()
-
-	return int64(len(self.buf)), nil
-}
-
-func (self *MemoryWriter) Update(data []byte, offset int64) error {
-	defer api.InstrumentWithDelay("update", "MemoryWriter", nil)()
-
-	err := self._Flush()
-	if err != nil {
-		return err
-	}
-
-	buff, ok := self.memory_file_store.Get(self.filename)
-	if !ok {
-		return os.ErrNotExist
-	}
-
-	if offset >= int64(len(buff)) {
-		return os.ErrNotExist
-	}
-
-	// Write the bytes into buffer offset
-	for i := 0; i < len(data); i++ {
-		if offset >= int64(len(buff)) {
-			buff = append(buff, data[i])
-		} else {
-			buff[offset] = data[i]
-		}
-		offset++
-	}
-
-	self.memory_file_store.mu.Lock()
-	defer self.memory_file_store.mu.Unlock()
-
-	self.memory_file_store.Data.Set(self.filename, buff)
-	self.buf = buff
-	return nil
-}
-
-func (self *MemoryWriter) Write(data []byte) (int, error) {
-	defer api.InstrumentWithDelay("write", "MemoryWriter", nil)()
-
-	self.memory_file_store.mu.Lock()
-	defer self.memory_file_store.mu.Unlock()
-
-	self.buf = append(self.buf, data...)
-	return len(data), nil
-}
-
-func (self *MemoryWriter) Flush() error {
-	self.memory_file_store.mu.Lock()
-	defer self.memory_file_store.mu.Unlock()
-
-	return self._Flush()
-}
-
-func (self *MemoryWriter) _Flush() error {
-	self.memory_file_store.Data.Set(self.filename, self.buf)
-	self.buf = nil
-
-	return nil
-}
-
-func (self *MemoryWriter) Close() error {
-	if self.closed {
-		// panic("MemoryWriter already closed")
-	}
-	self.closed = true
-
-	// MemoryWriter is actually synchronous... Complete on close.
-	if self.completion != nil &&
-		!utils.CompareFuncs(self.completion, utils.SyncCompleter) {
-		defer self.completion()
-	}
-
-	self.memory_file_store.mu.Lock()
-	defer self.memory_file_store.mu.Unlock()
-
-	self.memory_file_store.Data.Set(self.filename, self.buf)
-	return nil
-}
-
-func (self *MemoryWriter) Truncate() error {
-	defer api.InstrumentWithDelay("truncate", "MemoryWriter", nil)()
-
-	self.memory_file_store.mu.Lock()
-	defer self.memory_file_store.mu.Unlock()
-
-	self.buf = nil
-	return nil
-}
-
 type MemoryFileStore struct {
 	mu sync.Mutex
 
@@ -243,6 +68,7 @@ type MemoryFileStore struct {
 	Data       *ordereddict.Dict
 	Paths      *ordereddict.Dict
 	db         datastore.DataStore
+	Locker     *locker.PathLocker
 }
 
 func (self *MemoryFileStore) Debug() {
@@ -254,18 +80,17 @@ func (self *MemoryFileStore) DebugString() string {
 	defer self.mu.Unlock()
 
 	result := "MemoryFileStore: \n"
-	for _, k := range self.Data.Keys() {
-		v_any, _ := self.Data.Get(k)
-		v := v_any.([]byte)
+	for _, i := range self.Data.Items() {
+		v := i.Value.([]byte)
 		// Render index files especially
-		if strings.HasSuffix(k, ".index") ||
-			strings.HasSuffix(k, ".idx") ||
-			strings.HasSuffix(k, ".tidx") {
-			result += fmt.Sprintf("%v: %v\n", k, hex.Dump(v))
+		if strings.HasSuffix(i.Key, ".index") ||
+			strings.HasSuffix(i.Key, ".idx") ||
+			strings.HasSuffix(i.Key, ".tidx") {
+			result += fmt.Sprintf("%v: %v\n", i.Key, hex.Dump(v))
 			continue
 		}
 
-		result += fmt.Sprintf("%v: %v\n", k, string(v))
+		result += fmt.Sprintf("%v: %v\n", i.Key, string(v))
 	}
 
 	return result
@@ -275,20 +100,37 @@ func (self *MemoryFileStore) ReadFile(path api.FSPathSpec) (api.FileReader, erro
 	defer api.InstrumentWithDelay("read_open", "MemoryFileStore", nil)()
 
 	self.mu.Lock()
-	defer self.mu.Unlock()
-
 	filename := pathSpecToPath(self.db, self.config_obj, path)
 	self.Trace("ReadFile", filename)
+
 	_, pres := self.Data.Get(filename)
-	if pres {
-		return &MemoryReader{
-			pathSpec_:         path,
-			filename:          filename,
-			memory_file_store: self,
-		}, nil
+	if !pres {
+		self.mu.Unlock()
+		return nil, os.ErrNotExist
 	}
 
-	return nil, os.ErrNotExist
+	reader := &MemoryReader{
+		pathSpec_:         path,
+		filename:          filename,
+		memory_file_store: self,
+	}
+	self.mu.Unlock()
+
+	if path.Type() == api.PATH_TYPE_FILESTORE_CHUNK_INDEX {
+		return reader, nil
+	}
+
+	chunk_reader, err := self.ReadFile(
+		path.SetType(api.PATH_TYPE_FILESTORE_CHUNK_INDEX))
+	if err != nil {
+		return reader, nil
+	}
+
+	res := &CompressedMemoryReader{
+		chunkIndex: api.NewChunkIndex(chunk_reader),
+		reader:     reader,
+	}
+	return res, nil
 }
 
 func (self *MemoryFileStore) WriteFile(path api.FSPathSpec) (api.FileWriter, error) {
@@ -299,6 +141,9 @@ func (self *MemoryFileStore) WriteFileWithCompletion(
 	path api.FSPathSpec, completion func()) (api.FileWriter, error) {
 
 	defer api.InstrumentWithDelay("write_open", "MemoryFileStore", nil)()
+
+	locker := self.Locker.GetHandle(path)
+	defer locker.Close()
 
 	self.mu.Lock()
 	defer self.mu.Unlock()
@@ -312,32 +157,42 @@ func (self *MemoryFileStore) WriteFileWithCompletion(
 	self.Data.Set(filename, buf)
 	self.Paths.Set(filename, path)
 
-	return &MemoryWriter{
+	return locker.WrapWriter(&MemoryWriter{
 		buf:               buf.([]byte),
+		pathSpec_:         path,
 		memory_file_store: self,
 		filename:          filename,
 		completion:        completion,
-	}, nil
+	}), nil
 }
 
 func (self *MemoryFileStore) StatFile(path api.FSPathSpec) (api.FileInfo, error) {
 	defer api.InstrumentWithDelay("stat", "MemoryFileStore", nil)()
 
-	self.mu.Lock()
-	defer self.mu.Unlock()
-
 	filename := pathSpecToPath(self.db, self.config_obj, path)
 	self.Trace("StatFile", filename)
-	buff, pres := self.Data.Get(filename)
-	if !pres {
-		return nil, os.ErrNotExist
+
+	res := &vtesting.MockFileInfo{
+		Name_:     path.Base(),
+		PathSpec_: path,
+		FullPath_: filename,
 	}
 
-	return &vtesting.MockFileInfo{
-		Name_:     path.Base(),
-		FullPath_: filename,
-		Size_:     int64(len(buff.([]byte))),
-	}, nil
+	chunk_fd, err := self.ReadFile(
+		path.SetType(api.PATH_TYPE_FILESTORE_CHUNK_INDEX))
+	if err == nil {
+		chunk_index := api.NewChunkIndex(chunk_fd)
+		res.Size_ = chunk_index.FileSize()
+		return res, nil
+	}
+
+	buff, pres := self.Data.Get(filename)
+	if !pres {
+		return nil, utils.NotFoundError
+	}
+
+	res.Size_ = int64(len(buff.([]byte)))
+	return res, nil
 }
 
 func (self *MemoryFileStore) Move(src, dest api.FSPathSpec) error {
@@ -350,7 +205,7 @@ func (self *MemoryFileStore) Move(src, dest api.FSPathSpec) error {
 	dest_filename := pathSpecToPath(self.db, self.config_obj, dest)
 	buff, pres := self.Data.Get(src_filename)
 	if !pres {
-		return os.ErrNotExist
+		return utils.NotFoundError
 	}
 
 	self.Data.Set(dest_filename, buff)
@@ -369,13 +224,15 @@ func (self *MemoryFileStore) ListDirectory(root_path api.FSPathSpec) ([]api.File
 
 	root_components := root_path.Components()
 
+	untyped := path_specs.IsComponentUntyped(root_components)
+
 	// Mapping between the base name and the files
 	seen_files := make(map[string]api.FileInfo)
 	seen_dirs := make(map[string]api.FileInfo)
 
-	for _, filename := range self.Paths.Keys() {
-		path_spec_any, _ := self.Paths.Get(filename)
-		path_spec := path_spec_any.(api.FSPathSpec)
+	for _, i := range self.Paths.Items() {
+		filename := i.Key
+		path_spec := i.Value.(api.FSPathSpec)
 
 		if !path_specs.IsSubPath(root_path, path_spec) {
 			continue
@@ -405,8 +262,15 @@ func (self *MemoryFileStore) ListDirectory(root_path api.FSPathSpec) ([]api.File
 				continue
 			}
 
+			name := path_spec.Base()
+			// Force the file to be untyped.
+			if untyped {
+				name += api.GetExtensionForFilestore(path_spec)
+				path_spec = path_spec.SetType(api.PATH_TYPE_FILESTORE_ANY)
+			}
+
 			new_child := &vtesting.MockFileInfo{
-				Name_:     path_spec.Base(),
+				Name_:     name,
 				PathSpec_: path_spec,
 				FullPath_: path_spec.AsClientPath(),
 				Size_:     int64(len(v)),
@@ -420,7 +284,7 @@ func (self *MemoryFileStore) ListDirectory(root_path api.FSPathSpec) ([]api.File
 			// The next level after root_path
 			name := components[len(root_components)]
 			child := root_path.AddUnsafeChild(name).
-				SetType(api.PATH_TYPE_DATASTORE_DIRECTORY)
+				SetType(api.PATH_TYPE_FILESTORE_DIRECTORY)
 
 			new_child := &vtesting.MockFileInfo{
 				Name_:     child.Base(),
@@ -470,9 +334,7 @@ func (self *MemoryFileStore) Delete(path api.FSPathSpec) error {
 }
 
 func (self *MemoryFileStore) Trace(name, filename string) {
-	return
-
-	fmt.Printf("Trace MemoryFileStore: %v: %v\n", name, filename)
+	// fmt.Printf("Trace MemoryFileStore: %v: %v\n", name, filename)
 }
 
 func (self *MemoryFileStore) Get(filename string) ([]byte, bool) {

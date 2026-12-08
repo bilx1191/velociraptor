@@ -22,7 +22,7 @@ func (self ListFavoritesPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("favorites_list", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "favorites_list", args)()
 
 		err := services.RequireFrontend()
 		if err != nil {
@@ -34,7 +34,7 @@ func (self ListFavoritesPlugin) Call(
 		// to add their own favorites.
 		config_obj, ok := vql_subsystem.GetServerConfig(scope)
 		if !ok {
-			scope.Log("favorites_save: Command can only run on the server")
+			scope.Log("favorites_list: Command can only run on the server")
 			return
 		}
 
@@ -75,8 +75,9 @@ func (self ListFavoritesPlugin) Call(
 func (self ListFavoritesPlugin) Info(
 	scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name: "favorites_list",
-		Doc:  "List all user's favorites.",
+		Name:     "favorites_list",
+		Doc:      "List all user's favorites.",
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 

@@ -25,11 +25,12 @@ import (
 	"github.com/Velocidex/ordereddict"
 	"www.velocidex.com/golang/velociraptor/acls"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	artifact_paths "www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/result_sets"
 	"www.velocidex.com/golang/velociraptor/utils"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/velociraptor/vql/functions"
 	"www.velocidex.com/golang/vfilter"
@@ -96,7 +97,7 @@ func (self MonitoringLogsPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("monitoring_logs", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "monitoring_logs", args)()
 
 		// Depending on the parameters, we need to read from
 		// different places.
@@ -142,7 +143,7 @@ func (self MonitoringLogsPlugin) Info(
 		Name:     "monitoring_logs",
 		Doc:      "Retrieve log messages from client event monitoring for the specified client id and artifact",
 		ArgType:  type_map.AddType(scope, &MonitoringLogsPluginArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.READ_RESULTS).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.READ_RESULTS).Build(),
 	}
 }
 
@@ -152,14 +153,11 @@ func getResultSetReader(
 	arg *MonitoringLogsPluginArgs) (result_sets.TimedResultSetReader, error) {
 
 	if arg.Artifact != "" {
-		if arg.Source != "" {
-			arg.Artifact = arg.Artifact + "/" + arg.Source
-			arg.Source = ""
-		}
+		arg.Artifact = paths.FullArtifactName(arg.Artifact, arg.Source)
 
-		mode := paths.MODE_CLIENT_EVENT
-		if arg.ClientId == "server" {
-			mode = paths.MODE_SERVER_EVENT
+		mode := artifact_modes.MODE_CLIENT_EVENT
+		if arg.ClientId == constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
+			mode = artifact_modes.MODE_SERVER_EVENT
 		}
 
 		path_manager := artifact_paths.NewArtifactLogPathManagerWithMode(

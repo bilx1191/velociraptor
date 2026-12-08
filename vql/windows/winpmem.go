@@ -5,11 +5,13 @@ package windows
 
 import (
 	"context"
+	"io"
 	"os"
 	"time"
 
 	"github.com/Velocidex/WinPmem/go-winpmem"
 	"github.com/Velocidex/ordereddict"
+	"www.velocidex.com/golang/velociraptor/accessors/file"
 	winpmem_accessor "www.velocidex.com/golang/velociraptor/accessors/winpmem"
 	"www.velocidex.com/golang/velociraptor/acls"
 	"www.velocidex.com/golang/velociraptor/utils/tempfile"
@@ -40,7 +42,7 @@ func (self WinpmemFunction) Call(
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("winpmem", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "winpmem", args)()
 
 	err := vql_subsystem.CheckAccess(scope, acls.MACHINE_STATE)
 	if err != nil {
@@ -88,7 +90,8 @@ func (self WinpmemFunction) Call(
 				return vfilter.Null{}
 			}
 		} else {
-			tmpfile, err = os.OpenFile(arg.DriverPath,
+
+			tmpfile, err = file.OpenFileForWriting(scope, arg.DriverPath,
 				os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0660)
 			if err != nil {
 				scope.Log("winpmem: %v", err)
@@ -114,7 +117,7 @@ func (self WinpmemFunction) Call(
 			winpmem.UninstallDriver(tmpfile.Name(), arg.ServiceName, logger)
 
 			// Always try to remove the temp file.
-			filesystem.RemoveFile(0, tmpfile.Name(), root_scope)
+			filesystem.RemoveTmpFile(0, tmpfile.Name(), root_scope)
 			utils_tempfile.RemoveTmpFile(tmpfile.Name(), nil)
 		})
 
@@ -133,7 +136,7 @@ func (self WinpmemFunction) Call(
 
 	// The user asked for a memory image.
 	if arg.ImagePath != "" {
-		out_fd, err := os.OpenFile(arg.ImagePath,
+		out_fd, err := file.OpenFileForWriting(scope, arg.ImagePath,
 			os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0660)
 		if err != nil {
 			scope.Log("winpmem: %v", err)
@@ -163,7 +166,7 @@ func (self WinpmemFunction) Call(
 
 		out_fd.Close()
 
-		offset, _ := out_fd.Seek(0, os.SEEK_CUR)
+		offset, _ := out_fd.Seek(0, io.SeekCurrent)
 		result.Set("ImageSize", offset)
 		result.Set("Image", out_fd.Name())
 	}
@@ -173,10 +176,12 @@ func (self WinpmemFunction) Call(
 
 func (self WinpmemFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:     "winpmem",
-		Doc:      "Uses the winpmem driver to take a memory image. This plugin is also needed to facilitate the winpmem accessor.",
-		ArgType:  type_map.AddType(scope, &WinpmemArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.MACHINE_STATE).Build(),
+		Name:    "winpmem",
+		Doc:     "Uses the winpmem driver to take a memory image. This plugin is also needed to facilitate the winpmem accessor.",
+		ArgType: type_map.AddType(scope, &WinpmemArgs{}),
+		Metadata: vql.VQLMetadata().Permissions(
+			acls.MACHINE_STATE, acls.FILESYSTEM_WRITE).Build(),
+		Version: 2,
 	}
 }
 

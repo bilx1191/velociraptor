@@ -2,7 +2,7 @@
   The client info manager caches client information in memory for
   quick access without having to generate IO for each client record.
 
-  We maintain client stats as as:
+  We maintain client stats as:
 
   - Ping time - When the client was last seen - this is useful for the GUI
 
@@ -43,9 +43,10 @@ import (
 	"time"
 
 	"github.com/Velocidex/ordereddict"
-	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/logging"
+	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/services/journal"
 	"www.velocidex.com/golang/velociraptor/utils"
@@ -59,7 +60,6 @@ var (
 type ClientInfoManager struct {
 	config_obj       *config_proto.Config
 	uuid             int64
-	mu               sync.Mutex
 	mutation_manager *MutationManager
 
 	storage *Store
@@ -72,7 +72,7 @@ func (self *ClientInfoManager) ListClients(ctx context.Context) <-chan string {
 
 		for _, key := range self.storage.Keys() {
 			// Ignore the server - it is not a real client.
-			if key == "server" {
+			if key == constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
 				continue
 			}
 
@@ -102,70 +102,59 @@ func (self *ClientInfoManager) GetStats(
 	}, nil
 }
 
-// Checks the notification service for all currently connected clients
-// so we may send the most up to date Ping information possible.
-func (self *ClientInfoManager) UpdateMostRecentPing(ctx context.Context) {
-	notifier, err := services.GetNotifier(self.config_obj)
-	if err != nil {
-		return
-	}
-	now := uint64(time.Now().UnixNano() / 1000)
-	update_stat := &services.Stats{}
-	for _, client_id := range self.mutation_manager.pings.Keys() {
-		if notifier.IsClientDirectlyConnected(client_id) {
-			update_stat.Ping = now
-			self.UpdateStats(ctx, client_id, update_stat)
-		}
-	}
-}
-
 func (self *ClientInfoManager) UpdateStats(
 	ctx context.Context,
 	client_id string,
 	stats *services.Stats) error {
 
-	record, err := self.storage.GetRecord(client_id)
-	if err != nil {
-		// If a record does not exist, just make one
-		record = &actions_proto.ClientInfo{
-			ClientId: client_id,
-		}
+	if self.mutation_manager == nil {
+		return nil
 	}
 
-	if stats.Ping > 0 && stats.Ping > record.Ping {
-		if self.mutation_manager != nil {
-			self.mutation_manager.AddPing(client_id, stats.Ping)
-		}
-		record.Ping = stats.Ping
-	}
+	return self.storage.Modify(ctx, self.config_obj, client_id,
+		func(record *services.ClientInfo) (*services.ClientInfo, error) {
+			var changed bool
 
-	if stats.IpAddress != "" &&
-		stats.IpAddress != record.IpAddress {
-		if self.mutation_manager != nil {
-			self.mutation_manager.AddIPAddress(client_id, stats.IpAddress)
-		}
-		record.IpAddress = stats.IpAddress
-	}
+			// If there is no record, then create one.
+			if record == nil {
+				return nil, fmt.Errorf("Client %v: %w", client_id, utils.NotFoundError)
+			}
 
-	if stats.LastHuntTimestamp > 0 &&
-		stats.LastHuntTimestamp > record.LastHuntTimestamp {
-		if self.mutation_manager != nil {
-			self.mutation_manager.AddLastHuntTimestamp(
-				client_id, stats.LastHuntTimestamp)
-		}
-		record.LastHuntTimestamp = stats.LastHuntTimestamp
-	}
+			if stats.Ping > 0 && stats.Ping > record.Ping {
+				self.mutation_manager.AddPing(client_id, stats.Ping)
+				record.Ping = stats.Ping
+				changed = true
+			}
 
-	if stats.LastEventTableVersion > 0 &&
-		stats.LastEventTableVersion > record.LastEventTableVersion {
-		if self.mutation_manager != nil {
-			self.mutation_manager.AddLastEventTableVersion(client_id,
-				stats.LastEventTableVersion)
-		}
-		record.LastEventTableVersion = stats.LastEventTableVersion
-	}
+			if stats.IpAddress != "" &&
+				stats.IpAddress != record.IpAddress {
+				self.mutation_manager.AddIPAddress(client_id, stats.IpAddress)
+				record.IpAddress = stats.IpAddress
+				changed = true
+			}
 
-	return self.storage.SetRecord(self.config_obj, record)
+			if stats.LastHuntTimestamp > 0 &&
+				stats.LastHuntTimestamp > record.LastHuntTimestamp {
+				self.mutation_manager.AddLastHuntTimestamp(
+					client_id, stats.LastHuntTimestamp)
+				record.LastHuntTimestamp = stats.LastHuntTimestamp
+				changed = true
+			}
+
+			if stats.LastEventTableVersion > 0 &&
+				stats.LastEventTableVersion > record.LastEventTableVersion {
+				self.mutation_manager.AddLastEventTableVersion(client_id,
+					stats.LastEventTableVersion)
+				record.LastEventTableVersion = stats.LastEventTableVersion
+				changed = true
+			}
+
+			if !changed {
+				return nil, nil
+			}
+
+			return record, nil
+		})
 }
 
 func (self *ClientInfoManager) Start(
@@ -202,14 +191,32 @@ func (self *ClientInfoManager) Start(
 			defer wg.Done()
 
 			// When we teardown write the data to storage if needed.
-			defer self.storage.SaveSnapshot(ctx, config_obj, SYNC_UPDATE)
+			defer func() {
+				// Wait here until the snapshot is fully saved.
+				timed_ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+				defer cancel()
+
+				err := self.storage.SaveSnapshot(timed_ctx, config_obj, SYNC_UPDATE)
+				if err != nil {
+					logger.Error("<red>ClientInfo Manager</>: SaveSnapshot: %v", err)
+				}
+			}()
 
 			for {
+				last_run := utils.GetTime().Now()
+
 				select {
 				case <-ctx.Done():
 					return
 
 				case <-time.After(utils.Jitter(write_time)):
+					if utils.GetTime().Now().Sub(last_run) < 10*time.Second {
+						if !utils.SleepWithCtx(ctx, time.Minute) {
+							return
+						}
+						continue
+					}
+
 					err := self.storage.SaveSnapshot(ctx, config_obj, !SYNC_UPDATE)
 					if err != nil {
 						logger.Error(
@@ -224,7 +231,7 @@ func (self *ClientInfoManager) Start(
 		// Minions watch for Server.Internal.ClientInfoSnapshot to
 		// trigger their snapshot loading.
 		err := journal.WatchQueueWithCB(ctx, config_obj, wg,
-			"Server.Internal.ClientInfoSnapshot",
+			artifacts.CLIENT_INFO_SNAPSHOT_READY,
 			"ClientInfoManager",
 			self.ProcessSnapshotWrites)
 		if err != nil {
@@ -237,16 +244,16 @@ func (self *ClientInfoManager) Start(
 	// update. Minions listen for this event and immediately update
 	// the has_tasks field in the client record.
 	err := journal.WatchQueueWithCB(ctx, config_obj, wg,
-		"Server.Internal.ClientTasks",
+		artifacts.CLIENT_INFO_TASK,
 		"ClientInfoManager",
 		self.ProcessNotification)
 	if err != nil {
 		return err
 	}
 
-	// Watch for flow completions and unset the inflight status.
+	// Watch for flow completions and unset the in-flight status.
 	err = journal.WatchQueueWithCB(ctx, config_obj, wg,
-		"System.Flow.Completion",
+		artifacts.FLOW_COMPLETION,
 		"ClientInfoManager",
 		self.ProcessFlowCompletion)
 	if err != nil {
@@ -256,7 +263,7 @@ func (self *ClientInfoManager) Start(
 	// This is a queue that synchronizes all nodes on which flows are
 	// in flight.
 	err = journal.WatchQueueWithCB(ctx, config_obj, wg,
-		"Server.Internal.ClientScheduled",
+		artifacts.CLIENT_INFO_SCHEDULED,
 		"ClientInfoManager",
 		self.ProcessInFlightNotifications)
 	if err != nil {
@@ -265,7 +272,7 @@ func (self *ClientInfoManager) Start(
 
 	// The master will be informed when new clients appear.
 	err = journal.WatchQueueWithCB(ctx, config_obj, wg,
-		"Server.Internal.ClientPing",
+		artifacts.CLIENT_INFO_SYNC,
 		"ClientInfoManager",
 		self.ProcessPing)
 	if err != nil {
@@ -313,7 +320,7 @@ func (self *ClientInfoManager) ProcessInFlightNotifications(
 	}
 
 	remove, pres := row.GetBool("ClearFlows")
-	// Just clear all the flows - we dont need to track
+	// Just clear all the flows - we don't need to track
 	// them. This only happens when communicating with older
 	// clients that do not support it.
 	if remove || pres {
@@ -323,7 +330,7 @@ func (self *ClientInfoManager) ProcessInFlightNotifications(
 					return nil, utils.NotFoundError
 				}
 
-				// Just clear all the flows - we dont need to track
+				// Just clear all the flows - we don't need to track
 				// them. This only happens when communicating with older
 				// clients that do not support it.
 				client_info.InFlightFlows = nil
@@ -418,14 +425,18 @@ func (self *ClientInfoManager) MutationSync(
 				logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
 				logger.Debug("ClientInfoManager: sending a mutation with %v items", size)
 
-				// Update the ping info to the latest
-				//self.UpdateMostRecentPing()
+				mutation, len := self.mutation_manager.GetMutation()
+				if len > 0 {
+					row := ordereddict.NewDict().
+						Set("Mutation", mutation).
+						Set("From", self.uuid)
 
-				journal.PushRowsToArtifactAsync(ctx, config_obj,
-					ordereddict.NewDict().
-						Set("Mutation", self.mutation_manager.GetMutation()).
-						Set("From", self.uuid),
-					"Server.Internal.ClientPing")
+					journal.PushRowsToArtifactAsync(ctx, config_obj,
+						row,
+						artifacts.CLIENT_INFO_SYNC.
+							WithSuperUser().WithFrom(
+							utils.ToString(self.uuid)))
+				}
 			}
 		}
 	}
@@ -457,10 +468,16 @@ func (self *ClientInfoManager) ProcessPing(
 			if !pres {
 				continue
 			}
-			record, err := self.storage.GetRecord(client_id)
-			if err == nil {
-				record.Ping = uint64(value)
-				self.storage.SetRecord(self.config_obj, record)
+			err := self.storage.Modify(ctx, self.config_obj, client_id,
+				func(client_info *services.ClientInfo) (*services.ClientInfo, error) {
+					if client_info == nil {
+						return nil, fmt.Errorf("Client %v: %w", client_id, utils.NotFoundError)
+					}
+					client_info.Ping = uint64(value)
+					return client_info, nil
+				})
+			if err != nil {
+				return err
 			}
 		}
 	}
@@ -472,10 +489,16 @@ func (self *ClientInfoManager) ProcessPing(
 			if !pres {
 				continue
 			}
-			record, err := self.storage.GetRecord(client_id)
-			if err == nil {
-				record.IpAddress = value
-				self.storage.SetRecord(self.config_obj, record)
+			err := self.storage.Modify(ctx, self.config_obj, client_id,
+				func(client_info *services.ClientInfo) (*services.ClientInfo, error) {
+					if client_info == nil {
+						return nil, utils.NotFoundError
+					}
+					client_info.IpAddress = value
+					return client_info, nil
+				})
+			if err != nil {
+				return err
 			}
 		}
 	}
@@ -488,10 +511,17 @@ func (self *ClientInfoManager) ProcessPing(
 				continue
 			}
 
-			record, err := self.storage.GetRecord(client_id)
-			if err == nil {
-				record.LastHuntTimestamp = uint64(value)
-				self.storage.SetRecord(self.config_obj, record)
+			err := self.storage.Modify(ctx, self.config_obj, client_id,
+				func(client_info *services.ClientInfo) (*services.ClientInfo, error) {
+					if client_info == nil {
+						return nil, utils.NotFoundError
+					}
+
+					client_info.LastHuntTimestamp = uint64(value)
+					return client_info, nil
+				})
+			if err != nil {
+				return err
 			}
 		}
 	}
@@ -504,10 +534,18 @@ func (self *ClientInfoManager) ProcessPing(
 				continue
 			}
 
-			record, err := self.storage.GetRecord(client_id)
-			if err == nil {
-				record.LastEventTableVersion = uint64(value)
-				self.storage.SetRecord(self.config_obj, record)
+			err := self.storage.Modify(ctx, self.config_obj, client_id,
+				func(client_info *services.ClientInfo) (*services.ClientInfo, error) {
+					if client_info == nil {
+						return nil, utils.NotFoundError
+					}
+
+					client_info.LastEventTableVersion = uint64(value)
+					return client_info, nil
+				})
+
+			if err != nil {
+				return err
 			}
 		}
 	}
@@ -526,7 +564,8 @@ func (self *ClientInfoManager) Get(
 	ctx context.Context, client_id string) (*services.ClientInfo, error) {
 	record, err := self.storage.GetRecord(client_id)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("Client ID %v not known in this org: %w",
+			client_id, err)
 	}
 
 	// If the client is presently connected, then update the current
@@ -535,12 +574,22 @@ func (self *ClientInfoManager) Get(
 	notifier, err := services.GetNotifier(self.config_obj)
 	if err == nil {
 		if notifier.IsClientDirectlyConnected(client_id) {
-			record.Ping = uint64(utils.GetTime().Now().UnixNano() / 1000)
-			self.storage.SetRecord(self.config_obj, record)
+			err := self.storage.Modify(ctx, self.config_obj, client_id,
+				func(client_info *services.ClientInfo) (*services.ClientInfo, error) {
+					if client_info != nil {
+						return nil, nil
+					}
+
+					client_info.Ping = uint64(utils.GetTime().Now().UnixNano() / 1000)
+					return client_info, nil
+				})
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
-	return &services.ClientInfo{*record}, nil
+	return &services.ClientInfo{ClientInfo: record}, nil
 }
 
 func (self *ClientInfoManager) Remove(ctx context.Context, client_id string) {
@@ -554,21 +603,30 @@ func (self *ClientInfoManager) Set(
 		return invalidClientError
 	}
 
-	return self.storage.SetRecord(self.config_obj, &client_info.ClientInfo)
+	err := self.ValidateClientId(client_info.ClientId, services.SERVER_OK)
+	if err != nil {
+		return err
+	}
+
+	return self.storage.SetRecord(self.config_obj, client_info.ClientInfo)
 }
 
 func NewClientInfoManager(
 	ctx context.Context,
 	wg *sync.WaitGroup,
-	config_obj *config_proto.Config) (*ClientInfoManager, error) {
+	config_obj *config_proto.Config) (services.ClientInfoManager, error) {
+
+	if config_obj.Datastore == nil {
+		return &DummyClientInfoManager{}, nil
+	}
 
 	// Calculate a unique id for each service.
 	service := &ClientInfoManager{
 		config_obj:       config_obj,
 		uuid:             utils.GetGUID(),
-		mutation_manager: NewMutationManager(),
+		mutation_manager: NewMutationManager(config_obj),
 	}
-	service.storage = NewStorage(service.uuid)
+	service.storage = NewStorage(service.uuid, config_obj)
 
 	err := service.storage.LoadFromSnapshot(ctx, config_obj)
 	if err != nil {
@@ -591,16 +649,23 @@ func NewClientInfoManager(
 
 		<-ctx.Done()
 
-		utils.DlvBreak()
-
 		// When we shut down make sure to save the snapshot.
 		subctx, cancel := utils.WithTimeoutCause(
-			context.Background(), 100*time.Second,
+			context.Background(), 600*time.Second,
 			errors.New("ClientInfoService: deadline reached saving snapshot"))
 		defer cancel()
 
-		service.storage.SaveSnapshot(subctx, config_obj, SYNC_UPDATE)
+		err := service.storage.SaveSnapshot(subctx, config_obj, SYNC_UPDATE)
+		if err != nil {
+			logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+			logger.Error("ClientInfoService: SaveSnapshot: %v", err)
+		}
 	}()
+
+	err = service.Start(ctx, config_obj, wg)
+	if err != nil {
+		return nil, err
+	}
 
 	return service, nil
 }

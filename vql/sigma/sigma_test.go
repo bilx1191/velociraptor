@@ -53,6 +53,7 @@ type testCase struct {
 	fieldmappings     *ordereddict.Dict
 	rows              []*ordereddict.Dict
 	log_regex         string
+	expected_count    int // 0 = unchecked; >0 asserts exact row count
 	debug             bool
 }
 
@@ -151,6 +152,28 @@ detection:
 `,
 			fieldmappings: ordereddict.NewDict(),
 			rows:          testRows,
+		},
+		{
+			description: "Rule With Details with arrays",
+			rule: `
+title: RuleWithDetailsWithArrays
+# Indexes are 1 based - first element is %Data[1]%
+details: This is column Foo=%Data[1]% Bar=%Data[2]% Exceeded=%Data[6]%
+logsource:
+   product: windows
+   service: application
+
+detection:
+  selection:
+     Foo: Bar
+  condition: selection
+`,
+			fieldmappings: ordereddict.NewDict(),
+			rows: []*ordereddict.Dict{
+				ordereddict.NewDict().
+					Set("Foo", "Bar").
+					Set("Data", []string{"Element1", "Element2"}),
+			},
 		},
 		{
 			description: "Default Details in callback",
@@ -542,6 +565,39 @@ detection:
 			},
 		},
 		{
+			description: "One of Condition",
+			rule: `
+title: One Of
+logsource:
+  product: windows
+  service: application
+
+detection:
+  selection1:
+     Foo|base64offset|contains: hello
+  selection2:
+     Foo|base64offset|contains: test
+  selection3:
+    Foo|base64offset|contains|all:
+      - sprite
+      - pepsi
+  selection4:
+    Foo|base64offset|contains:
+      - velo
+      - ciraptorex
+  condition: 1 of selection*
+`,
+			fieldmappings: ordereddict.NewDict().
+				Set("Foo", "x=>x.Foo"),
+			debug: true,
+			rows: []*ordereddict.Dict{
+				ordereddict.NewDict().
+					Set("Match", "Should match selection1 and selection2 contains single element").
+					Set("Decoded", "jejfjefhellorfriufirtestkdkdg").
+					Set("Foo", base64.StdEncoding.EncodeToString([]byte("jejfjefhellorfriufirtestkdkdg"))),
+			},
+		},
+		{
 			description: "Test VQL Events",
 			rule: `
 title: VQL Events
@@ -617,6 +673,52 @@ detection:
 							Set("Baz", "Hello world"))),
 			},
 		},
+		{
+			description: "Wildcard in selection",
+			rule: `
+title: Wildcard in selection
+logsource:
+  product: windows
+  service: application
+
+detection:
+  selection:
+    PipeName: '\Posh*'
+  condition: selection
+`,
+			fieldmappings: ordereddict.NewDict(),
+			rows: []*ordereddict.Dict{
+				// Should match
+				ordereddict.NewDict().Set("PipeName", `\PoshAB12CD`),
+				// Should not match
+				ordereddict.NewDict().Set("PipeName", `\Pipe\Posh`),
+			},
+		},
+		{
+			description: "Wildcard in filter",
+			rule: `
+title: Wildcard in filter
+logsource:
+  product: windows
+  service: application
+
+detection:
+  selection:
+    DestPort: 135
+  filter:
+    Application|startswith: '\device\harddiskvolume?\Windows\'
+  condition: selection and not filter
+`,
+			fieldmappings: ordereddict.NewDict(),
+			rows: []*ordereddict.Dict{
+				// Should match
+				ordereddict.NewDict().Set("DestPort", 135).
+					Set("Application", `\device\harddiskvolume2\Users\x\evil.exe`),
+				// Should be excluded by the filter
+				ordereddict.NewDict().Set("DestPort", 135).
+					Set("Application", `\device\harddiskvolume2\windows\system32\certsrv.exe`),
+			},
+		},
 	}
 )
 
@@ -685,7 +787,7 @@ func (self *SigmaTestSuite) TestSigmaModifiers() {
 
 		if test_case.log_regex != "" {
 			assert.Regexp(self.T(), test_case.log_regex,
-				string(log_collector.Bytes()))
+				log_collector.String())
 		}
 
 		os.Stderr.Write(log_collector.Bytes())
@@ -1008,6 +1110,140 @@ level: high
 					Set("Timestamp", "2024-10-10T12:35:00+10").
 					Set("cs-method", "POST"),
 			},
+		}, {
+			// Two correlations referencing one source rule must both fire.
+			description: "Correlation Test Multiple correlations share one source rule",
+			rule: `
+title: Marker File Created
+id: 11111111-1111-1111-1111-111111111111
+name: marker_file_created
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 9999
+  condition: selection
+level: low
+---
+title: Correlation A
+id: aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa
+correlation:
+  type: event_count
+  rules:
+    - marker_file_created
+  group-by:
+    - Computer
+  timespan: 10s
+  condition:
+    gte: 1
+level: high
+---
+title: Correlation B
+id: bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb
+correlation:
+  type: event_count
+  rules:
+    - marker_file_created
+  group-by:
+    - Computer
+  timespan: 10s
+  condition:
+    gte: 1
+level: high
+`,
+			fieldmappings: ordereddict.NewDict().
+				Set("Timestamp", "x=>x.Timestamp").
+				Set("EventID", "x=>x.EventID").
+				Set("Computer", "x=>x.Computer"),
+			rows: []*ordereddict.Dict{
+				ordereddict.NewDict().
+					Set("Timestamp", "2026-05-18T12:00:00+10:00").
+					Set("EventID", 9999).
+					Set("Computer", "test"),
+			},
+			// One row per correlation rule.
+			expected_count: 2,
+		}, {
+			description: "Correlation Test gt only fires above threshold",
+			rule: base_rule_Failed_logon + `
+title: Failed logons gt
+correlation:
+    type: event_count
+    rules:
+        - failed_logon
+    group-by:
+        - TargetUserName
+    timespan: 5m
+    condition:
+        gt: 2
+`,
+			fieldmappings: loginEvents_field_mappings,
+
+			// User A has 3 events and B has 1: only A's third event
+			// is above the threshold.
+			rows: append(loginEvents, ordereddict.NewDict().
+				Set("Timestamp", "2024-10-10T12:25:00+10").
+				Set("EventID", 4625).
+				Set("TargetDomainName", "Domain").
+				Set("TargetUserName", "A")),
+			expected_count: 1,
+		}, {
+			description: "Correlation Test unknown condition operator is rejected",
+			rule: base_rule_Failed_logon + `
+title: Failed logons typo
+correlation:
+    type: event_count
+    rules:
+        - failed_logon
+    timespan: 5m
+    condition:
+        gtt: 1
+`,
+			fieldmappings: loginEvents_field_mappings,
+			rows:          loginEvents,
+			log_regex:     `unsupported correlation condition "gtt"`,
+		}, {
+			description: "Correlation Test VALUE_COUNT with gt",
+			rule: high_priv_enum + `
+title: Enumeration of more than 2 high-privilege groups
+correlation:
+  type: value_count
+  rules:
+    - privileged_group_enumeration
+  group-by:
+    - SubjectUserName
+  timespan: 15m
+  condition:
+    gt: 2
+    field: TargetUserName
+`,
+			fieldmappings: loginEvents_field_mappings,
+
+			// Fires on the third and fourth distinct groups.
+			rows: []*ordereddict.Dict{
+				ordereddict.NewDict().
+					Set("Timestamp", "2024-10-10T12:22:00+10").
+					Set("EventID", 4799).
+					Set("SubjectUserName", "admin").
+					Set("TargetUserName", "Administrators"),
+				ordereddict.NewDict().
+					Set("Timestamp", "2024-10-10T12:23:00+10").
+					Set("EventID", 4799).
+					Set("SubjectUserName", "admin").
+					Set("TargetUserName", "Remote Desktop Users"),
+				ordereddict.NewDict().
+					Set("Timestamp", "2024-10-10T12:24:00+10").
+					Set("EventID", 4799).
+					Set("SubjectUserName", "admin").
+					Set("TargetUserName", "Remote Management Users"),
+				ordereddict.NewDict().
+					Set("Timestamp", "2024-10-10T12:25:00+10").
+					Set("EventID", 4799).
+					Set("SubjectUserName", "admin").
+					Set("TargetUserName", "Distributed COM Users"),
+			},
+			expected_count: 2,
 		},
 	}
 )
@@ -1065,11 +1301,17 @@ func (self *SigmaTestSuite) TestSigmaCorrelations() {
 			return string(serialized1) < string(serialized2)
 		})
 
+		if test_case.expected_count > 0 {
+			assert.Equal(self.T(), test_case.expected_count, len(rows),
+				"%s: expected %d rows, got %d",
+				test_case.description, test_case.expected_count, len(rows))
+		}
+
 		result.Set(test_case.description, rows)
 
 		if test_case.log_regex != "" {
 			assert.Regexp(self.T(), test_case.log_regex,
-				string(log_collector.Bytes()))
+				log_collector.String())
 		}
 
 		os.Stderr.Write(log_collector.Bytes())

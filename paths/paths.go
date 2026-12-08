@@ -7,43 +7,27 @@ import (
 	"strings"
 )
 
-const (
-	// The different types of artifacts.
-	MODE_INVALID = iota
-	MODE_CLIENT
-	MODE_CLIENT_EVENT
-	MODE_SERVER
-	MODE_SERVER_EVENT
-	MODE_NOTEBOOK
-	INTERNAL
-)
-
-func ModeNameToMode(name string) int {
-	name = strings.ToUpper(name)
-	switch name {
-	case "CLIENT":
-		return MODE_CLIENT
-	case "CLIENT_EVENT":
-		return MODE_CLIENT_EVENT
-	case "SERVER":
-		return MODE_SERVER
-	case "SERVER_EVENT":
-		return MODE_SERVER_EVENT
-	case "NOTEBOOK":
-		return MODE_NOTEBOOK
-	case "INTERNAL":
-		return INTERNAL
-	}
-	return MODE_INVALID
-}
-
 // Fully qualified source names are obtained by joining the artifact
 // name to the source name. This splits them back up.
 func SplitFullSourceName(artifact_source string) (artifact string, source string) {
-	parts := strings.Split(artifact_source, "/")
+	parts := strings.SplitN(artifact_source, "/", 2)
 	if len(parts) == 2 {
 		return parts[0], parts[1]
 	}
 
 	return artifact_source, ""
+}
+
+func FullArtifactName(artifact_name, source_name string) string {
+	raw_artifact_name, original_source_name := SplitFullSourceName(artifact_name)
+
+	if source_name == "" {
+		source_name = original_source_name
+	}
+
+	if source_name != "" {
+		return raw_artifact_name + "/" + source_name
+	}
+
+	return raw_artifact_name
 }

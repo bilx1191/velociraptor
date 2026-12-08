@@ -6,7 +6,6 @@ import (
 	"github.com/Velocidex/ordereddict"
 	"www.velocidex.com/golang/velociraptor/acls"
 	"www.velocidex.com/golang/velociraptor/services"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -27,10 +26,13 @@ func (self *DeleteNotebookPlugin) Call(ctx context.Context,
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("notebook_delete", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "notebook_delete", args)()
 
 		arg := &DeleteNotebookArgs{}
 
+		// Deleting a whole notebook via automation is destructive, so
+		// keep SERVER_ADMIN here even though the interactive API uses
+		// NOTEBOOK_EDITOR.
 		err := vql_subsystem.CheckAccess(scope, acls.SERVER_ADMIN)
 		if err != nil {
 			scope.Log("notebook_delete: %s", err)
@@ -61,8 +63,12 @@ func (self *DeleteNotebookPlugin) Call(ctx context.Context,
 			return
 		}
 
-		notebook_manager.DeleteNotebook(ctx, arg.NotebookId,
+		err = notebook_manager.DeleteNotebook(ctx, arg.NotebookId,
 			output_chan, arg.ReallyDoIt)
+		if err != nil {
+			scope.Log("notebook_delete: %v", err)
+			return
+		}
 	}()
 
 	return output_chan
@@ -71,10 +77,12 @@ func (self *DeleteNotebookPlugin) Call(ctx context.Context,
 func (self DeleteNotebookPlugin) Info(
 	scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:     "notebook_delete",
-		Doc:      "Delete a notebook with all its cells. ",
-		ArgType:  type_map.AddType(scope, &DeleteNotebookArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.SERVER_ADMIN).Build(),
+		Name:    "notebook_delete",
+		Doc:     "Delete a notebook with all its cells. ",
+		ArgType: type_map.AddType(scope, &DeleteNotebookArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			ExecutionContext(vql_subsystem.MasterExecutionContext).
+			Permissions(acls.SERVER_ADMIN).Build(),
 	}
 }
 

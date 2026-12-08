@@ -56,7 +56,7 @@ export const ToStandardTime = value => {
         }
     }
 
-    // If the timestamp is anumber then it might be in sec, msec,
+    // If the timestamp is a number then it might be in sec, msec,
     // usec or nsec - we want to support all of those.
     if (!_.isNaN(value) &&  _.isNumber(value) && value > 0) {
         // Maybe nsec
@@ -113,7 +113,6 @@ class VeloTimestamp extends Component {
     render() {
         let value = this.props.iso || this.props.usec;
         let ts = ToStandardTime(value);
-
         if (_.isNaN(ts)) {
             return <></>;
         }
@@ -125,6 +124,10 @@ class VeloTimestamp extends Component {
 
         let timezone = this.context.traits.timezone || "UTC";
         let formatted_ts = FormatRFC3339(ts, timezone);
+        if (formatted_ts.match("Invalid date")) {
+            return <></>;
+        }
+
         return <>
                  <ContextMenu value={formatted_ts}>
                    <ToolTip tooltip={renderHumanTime(ts)}>

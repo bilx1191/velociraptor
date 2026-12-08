@@ -26,7 +26,7 @@ func (self RemappingFunc) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("remap", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "remap", args)()
 
 	arg := &RemappingArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -78,7 +78,8 @@ func (self RemappingFunc) Call(ctx context.Context,
 			return vfilter.Null{}
 		}
 
-		manager.Register(cp, accessor, "")
+		manager.Register(accessors.DescribeAccessor(accessor,
+			accessors.AccessorDescriptor{Name: cp}))
 	}
 
 	// Reset the scope to default for remapping accessors.
@@ -108,9 +109,10 @@ func (self RemappingFunc) Call(ctx context.Context,
 
 func (self RemappingFunc) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "remap",
-		Doc:     "Apply a remapping configuration to the root scope.",
-		ArgType: type_map.AddType(scope, &RemappingArgs{}),
+		Name:     "remap",
+		Doc:      "Apply a remapping configuration to the root scope.",
+		ArgType:  type_map.AddType(scope, &RemappingArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 

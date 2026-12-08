@@ -29,7 +29,7 @@ func (self ReadKeyValues) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("read_reg_key", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "read_reg_key", args)()
 
 		arg := &ReadKeyValuesArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -115,7 +115,8 @@ func (self ReadKeyValues) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *
 		Doc: "This is a convenience function for reading the entire " +
 			"registry key matching the globs. Emits dicts with keys " +
 			"being the value names and the values being the value data.",
-		ArgType: type_map.AddType(scope, &ReadKeyValuesArgs{}),
+		ArgType:  type_map.AddType(scope, &ReadKeyValuesArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 

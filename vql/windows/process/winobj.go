@@ -1,5 +1,6 @@
-//go:build windows && amd64
-// +build windows,amd64
+//go:build windows && (amd64 || arm64)
+// +build windows
+// +build amd64 arm64
 
 // References
 // http://blogs.microsoft.co.il/pavely/2014/02/05/creating-a-winobj-like-tool/
@@ -15,7 +16,7 @@ import (
 	"github.com/Velocidex/ordereddict"
 	"github.com/hillu/go-ntdll"
 	"www.velocidex.com/golang/velociraptor/acls"
-	"www.velocidex.com/golang/velociraptor/utils"
+	"www.velocidex.com/golang/velociraptor/utils/allocs"
 	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/velociraptor/vql/windows"
@@ -43,7 +44,7 @@ func (self WinObjPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("winobj", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "winobj", args)()
 
 		err := vql_subsystem.CheckAccess(scope, acls.MACHINE_STATE)
 		if err != nil {
@@ -108,7 +109,7 @@ func GetObjects(ctx context.Context,
 	}
 	defer ntdll.NtClose(dir_handle)
 
-	buffer := utils.AllocateBuff(1024 * 1024)
+	buffer := allocs.AllocateAlignedBuff(1024 * 1024)
 	length := uint32(0)
 	index := uint32(0)
 
@@ -133,9 +134,9 @@ func GetObjects(ctx context.Context,
 		}
 
 		object_directory_infos = append(object_directory_infos, item)
-
+		full_path := filepath.Join(path, item.Name.String())
 		info := &WinObjDesc{
-			Name: filepath.Join(path, item.Name.String()),
+			Name: full_path,
 			Type: item.TypeName.String(),
 		}
 		descObject(scope, info)
@@ -146,14 +147,12 @@ func GetObjects(ctx context.Context,
 		}
 
 		if item.TypeName.String() == "Directory" {
-			GetObjects(ctx, scope,
-				filepath.Join(path, item.Name.String()),
-				output_chan, depth+1)
+			GetObjects(ctx, scope, full_path, output_chan, depth+1)
 		}
 	}
 }
 
-// Encrich the WinObjDesc with additional information
+// Enrich the WinObjDesc with additional information
 func descObject(scope vfilter.Scope, info *WinObjDesc) {
 	switch info.Type {
 	case "SymbolicLink":

@@ -6,7 +6,7 @@
 
 // NOTE: The client's event table will be updated when the client's
 // table's version if one the following is changed:
-// 1. The global event table state was modified (eg. the user updated the GUI).
+// 1. The global event table state was modified (e.g.. the user updated the GUI).
 
 // 2. Any label was updated for that client which may have caused the
 // client to be added into the label group.
@@ -18,8 +18,13 @@ package client_monitoring
 import (
 	"context"
 	"errors"
-	"math/rand"
+	"fmt"
 	"sync"
+
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
+	"www.velocidex.com/golang/velociraptor/paths/artifacts"
+	"www.velocidex.com/golang/velociraptor/services/launcher"
+	"www.velocidex.com/golang/velociraptor/utils/rand"
 
 	"github.com/Velocidex/ordereddict"
 	"github.com/google/uuid"
@@ -78,7 +83,7 @@ type ClientEventTable struct {
 // Checks to see if we need to update the client event table. Each
 // client's table version is the timestamp when it received the event
 // table update. Clients need to renew their table if:
-// 1. Their version is behind the the global table version, or
+// 1. Their version is behind the global table version, or
 // 2. Their version is behind the latest label update.
 //
 // When the table is refreshed its version is set to the current
@@ -123,16 +128,21 @@ func (self *ClientEventTable) SetClientMonitoringState(
 	config_obj *config_proto.Config,
 	principal string,
 	state *flows_proto.ClientEventTable) error {
-	self.mu.Lock()
-	defer self.mu.Unlock()
-
-	return self.setClientMonitoringState(ctx, config_obj, principal, state)
+	state, err := self.setClientMonitoringState(
+		ctx, config_obj, principal, state)
+	if err == nil {
+		self.mu.Lock()
+		self.state = state
+		self.mu.Unlock()
+	}
+	return err
 }
 
 func compileArtifactCollectorArgs(
 	ctx context.Context,
 	config_obj *config_proto.Config,
-	artifact *flows_proto.ArtifactCollectorArgs) (
+	artifact *flows_proto.ArtifactCollectorArgs,
+	principal string) (
 	[]*actions_proto.VQLCollectorArgs, error) {
 
 	launcher, err := services.GetLauncher(config_obj)
@@ -157,8 +167,10 @@ func compileArtifactCollectorArgs(
 		log_delay = config_obj.Frontend.Resources.DefaultMonitoringLogBatchTime
 	}
 
+	acl_manager := acl_managers.NewServerACLManager(config_obj, principal)
 	return launcher.CompileCollectorArgs(
-		ctx, config_obj, acl_managers.NullACLManager{},
+		ctx, config_obj,
+		acl_manager,
 		repository, services.CompilerOptions{
 			ObfuscateNames:         true,
 			IgnoreMissingArtifacts: true,
@@ -166,15 +178,17 @@ func compileArtifactCollectorArgs(
 		}, artifact)
 }
 
-func compileState(ctx context.Context, config_obj *config_proto.Config,
-	state *flows_proto.ClientEventTable) (err error) {
+func compileState(ctx context.Context,
+	config_obj *config_proto.Config,
+	state *flows_proto.ClientEventTable,
+	principal string) (err error) {
 	if state.Artifacts == nil {
 		state.Artifacts = &flows_proto.ArtifactCollectorArgs{}
 	}
 
 	// Compile all the artifacts now for faster dispensing.
 	compiled, err := compileArtifactCollectorArgs(
-		ctx, config_obj, state.Artifacts)
+		ctx, config_obj, state.Artifacts, principal)
 	if err != nil {
 		return err
 	}
@@ -183,7 +197,7 @@ func compileState(ctx context.Context, config_obj *config_proto.Config,
 	// Now compile the label specific events
 	for _, table := range state.LabelEvents {
 		compiled, err := compileArtifactCollectorArgs(
-			ctx, config_obj, table.Artifacts)
+			ctx, config_obj, table.Artifacts, principal)
 		if err != nil {
 			logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
 			logger.Error("Unable to start client monitoring service: Error "+
@@ -198,49 +212,135 @@ func compileState(ctx context.Context, config_obj *config_proto.Config,
 	return nil
 }
 
-func (self *ClientEventTable) setClientMonitoringState(
+// Check if the user is able to launch **all** the artifacts specified
+// in the table. FIXME: We currently have no way to know which
+// artifacts the user added/removed so we need to check all the
+// artifacts. This means that if an artifact is set which requires a
+// certain permission (e.g. EXECVE) then **all** users that need to
+// manipulate the monitoring table will need to hae that permission -
+// regardless of they manipulate that artifact or another one.
+//
+// Ideally, this service should expose add/remove methods so we can
+// apply the permissions check to deltas only.
+func (self *ClientEventTable) checkClientMonitoringPermissins(
 	ctx context.Context,
 	config_obj *config_proto.Config,
 	principal string,
 	state *flows_proto.ClientEventTable) error {
 
+	manager, err := services.GetRepositoryManager(config_obj)
+	if err != nil {
+		return err
+	}
+
+	global_repo, err := manager.GetGlobalRepository(config_obj)
+	acl_manager := acl_managers.NewServerACLManager(config_obj, principal)
+
+	check_spec := func(
+		collector_args *flows_proto.ArtifactCollectorArgs) error {
+
+		for _, spec := range collector_args.Specs {
+			if !utils.InString(collector_args.Artifacts, spec.Artifact) {
+				collector_args.Artifacts = append(
+					collector_args.Artifacts, spec.Artifact)
+			}
+		}
+
+		// Also normalize the Artifacts list to ensure it matches up
+		// with the specs
+		for _, artifact_name := range collector_args.Artifacts {
+			artifact, pres := global_repo.Get(ctx, config_obj, artifact_name)
+			if !pres {
+				return fmt.Errorf("ClientEventTable: Artifact %v not known",
+					artifact_name)
+			}
+
+			artifact_mode := artifact_modes.ModeNameToMode(artifact.Type)
+			if artifact_mode != artifact_modes.MODE_CLIENT_EVENT {
+				return fmt.Errorf(
+					"ClientEventTable: Artifact %v is not a client event artifact",
+					artifact_name)
+			}
+
+			err := launcher.CheckAccess(artifact, "", acl_manager)
+			if err != nil {
+				return fmt.Errorf("ClientEventTable: Artifact %v: %w",
+					artifact_name, err)
+			}
+		}
+		return nil
+	}
+
+	// Check the All group.
+	err = check_spec(state.Artifacts)
+	if err != nil {
+		return err
+	}
+
+	// Check label groups
+	for _, label_spec := range state.LabelEvents {
+		err = check_spec(label_spec.Artifacts)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (self *ClientEventTable) setClientMonitoringState(
+	ctx context.Context,
+	config_obj *config_proto.Config,
+	principal string,
+	state *flows_proto.ClientEventTable) (
+	*flows_proto.ClientEventTable, error) {
+
 	if state.Artifacts == nil {
 		state.Artifacts = &flows_proto.ArtifactCollectorArgs{}
 	}
 
-	self.state = proto.Clone(state).(*flows_proto.ClientEventTable)
-	self.state.Version = uint64(utils.GetTime().Now().UnixNano())
+	err := self.checkClientMonitoringPermissins(
+		ctx, config_obj, principal, state)
+	if err != nil {
+		return nil, err
+	}
+
+	state = proto.Clone(state).(*flows_proto.ClientEventTable)
+	state.Version = uint64(utils.GetTime().Now().UnixNano())
 
 	// Store the new table in the data store.
 	db, err := datastore.GetDB(config_obj)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	err = compileState(ctx, config_obj, self.state)
+	err = compileState(ctx, config_obj, state, principal)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	err = db.SetSubject(config_obj, paths.ClientMonitoringFlowURN,
-		self.state)
+		state)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// Notify all the client monitoring tables that we got
 	// updated. This should cause all frontends to refresh.
 	journal, err := services.GetJournal(config_obj)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if principal != "" {
-		services.LogAudit(ctx,
+		err := services.LogAudit(ctx,
 			config_obj, principal, "SetClientMonitoringState",
 			ordereddict.NewDict().
 				Set("user", principal).
 				Set("state", self.state))
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	err = journal.PushRowsToArtifact(ctx, config_obj,
@@ -250,9 +350,11 @@ func (self *ClientEventTable) setClientMonitoringState(
 				Set("principal", principal).
 				Set("artifact", "ClientEventTable").
 				Set("op", "set"),
-		}, "Server.Internal.ArtifactModification", "", "")
+		},
+		artifacts.ARTIFACT_MODIFICATION.
+			WithSuperUser().WithFrom(principal))
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// This does not happen usually - on when running in GUI mode
@@ -260,7 +362,7 @@ func (self *ClientEventTable) setClientMonitoringState(
 	if config_obj.Defaults.EventChangeNotifyAllClients {
 		notifier, err := services.GetNotifier(config_obj)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		for _, c := range notifier.ListClients() {
@@ -268,7 +370,7 @@ func (self *ClientEventTable) setClientMonitoringState(
 		}
 	}
 
-	return nil
+	return state, nil
 }
 
 func (self *ClientEventTable) GetClientSpec(
@@ -328,7 +430,7 @@ func (self *ClientEventTable) GetClientUpdateEventTableMessage(
 	}
 
 	// Add a bit of randomness to the max wait to spread out
-	// client's updates so they do not syncronize load on the
+	// client's updates so they do not synchronize load on the
 	// server.
 	for _, event := range result.Event {
 		// Ensure responses do not come back too quickly
@@ -348,9 +450,6 @@ func (self *ClientEventTable) GetClientUpdateEventTableMessage(
 			jitter = 20
 		}
 		event.MaxWait += uint64(rand.Intn(int(jitter)))
-
-		// Event queries never time out
-		event.Timeout = 99999999
 	}
 
 	return &crypto_proto.VeloMessage{
@@ -366,7 +465,7 @@ func (self *ClientEventTable) ProcessServerMetadataModificationEvent(
 
 	// Only trigger on server metadata changes
 	client_id, pres := event.GetString("client_id")
-	if !pres || client_id != "server" {
+	if !pres || client_id != constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
 		return
 	}
 
@@ -390,9 +489,6 @@ func (self *ClientEventTable) ProcessArtifactModificationEvent(
 		return
 	}
 
-	logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
-	logger.Debug("<green>Updating Client Event Table</> because %v was updated", modified_name)
-
 	setter, _ := event.GetString("setter")
 
 	// Determine if the modified artifact affects us.
@@ -406,7 +502,7 @@ func (self *ClientEventTable) ProcessArtifactModificationEvent(
 		// anything but this is hard to know - not only do we need to
 		// look at the artifact in the event table but all
 		// dependencies as well. So for now we just recompile the
-		// event table when any artifact is changed. We dont expect
+		// event table when any artifact is changed. We don't expect
 		// this to be too frequent.
 		return true
 	}
@@ -441,7 +537,7 @@ func (self *ClientEventTable) LoadFromFile(
 
 	// Do not hold the lock while we compile event table from file -
 	// it can take some time and this is the critical path.
-	state, err := self.load_from_file(ctx, config_obj)
+	state, err := self.Load_from_file_(ctx, config_obj)
 	if err != nil {
 		return err
 	}
@@ -453,7 +549,7 @@ func (self *ClientEventTable) LoadFromFile(
 	return nil
 }
 
-func (self *ClientEventTable) load_from_file(
+func (self *ClientEventTable) Load_from_file_(
 	ctx context.Context, config_obj *config_proto.Config) (
 	*flows_proto.ClientEventTable, error) {
 
@@ -483,21 +579,27 @@ func (self *ClientEventTable) load_from_file(
 			})
 		logger.Info("Creating default Client Monitoring Service")
 
-		err = compileState(ctx, config_obj, state)
+		err = compileState(ctx, config_obj, state,
+			utils.GetSuperuserName(config_obj))
 		if err != nil {
 			return nil, err
 		}
 
 		state.Version = uint64(utils.GetTime().Now().UnixNano())
 
-		return state, self.setClientMonitoringState(ctx, config_obj, "", state)
+		return self.setClientMonitoringState(ctx, config_obj,
+			utils.GetSuperuserName(config_obj), state)
 	}
 
 	// Update the new version
 	state.Version = uint64(utils.GetTime().Now().UnixNano())
 
 	clear_caches(state)
-	return state, compileState(ctx, config_obj, state)
+
+	// The file is trusted, evaluate th artifacts with the superuser
+	// identity.
+	return state, compileState(ctx, config_obj, state,
+		utils.GetSuperuserName(config_obj))
 }
 
 // We need to re-load the event table from disk whenever the artifact
@@ -546,7 +648,7 @@ func (self *ClientEventTable) startLoadFileLoop(
 // Main loop.
 func (self *ClientEventTable) Start(
 	ctx context.Context,
-	wg *sync.WaitGroup, config_obj *config_proto.Config) error {
+	wg *sync.WaitGroup, config_obj *config_proto.Config) (err error) {
 
 	defer wg.Done()
 
@@ -559,15 +661,20 @@ func (self *ClientEventTable) Start(
 	}
 
 	wg.Add(1)
-	go self.startLoadFileLoop(ctx, wg, config_obj)
+	go func() {
+		err1 := self.startLoadFileLoop(ctx, wg, config_obj)
+		if err1 != nil && err == nil {
+			err = err1
+		}
+	}()
 
 	events, cancel := journal.Watch(
-		ctx, "Server.Internal.ArtifactModification",
+		ctx, artifacts.ARTIFACT_MODIFICATION,
 		"client_monitoring_service")
 	defer cancel()
 
 	metadata_mod_event, metadata_mod_event_cancel := journal.Watch(
-		ctx, "Server.Internal.MetadataModifications",
+		ctx, artifacts.CLIENT_METADATA_MODIFICATION,
 		"client_monitoring_service")
 	defer metadata_mod_event_cancel()
 

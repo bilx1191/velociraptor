@@ -1,5 +1,7 @@
-//go:build !arm && !mips
-// +build !arm,!mips
+//go:build !arm && !mips && !(linux && 386)
+// +build !arm
+// +build !mips
+// +build !linux !386
 
 package parsers
 
@@ -18,7 +20,6 @@ import (
 	"www.velocidex.com/golang/velociraptor/acls"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/utils"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	vfilter "www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -26,7 +27,6 @@ import (
 
 type PSTParserArgs struct {
 	Filename    *accessors.OSPath `vfilter:"required,field=filename,doc=The PST file to parse."`
-	FolderPath  string            `vfilter:"field=FolderPath,doc=The folder path to save the attachments from emails."`
 	Accessor    string            `vfilter:"optional,field=accessor,doc=The accessor to use"`
 	RawMessages bool              `vfilter:"optional,field=raw,doc=If set we emit the raw message object for all objects"`
 }
@@ -185,14 +185,14 @@ func (self *PSTParser) Call(
 			return
 		}
 
-		err = vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
+		accessor, err := accessors.GetAccessor(arg.Accessor, scope)
 		if err != nil {
-			scope.Log("parse_pst: %s", err)
+			scope.Log("parse_pst: %v", err)
 			return
 		}
 
 		pst_cache := pst_accessor.GetPSTCache(scope)
-		pstFile, err := pst_cache.Open(scope, arg.Accessor, arg.Filename)
+		pstFile, err := pst_cache.Open(scope, accessor, arg.Filename)
 		if err != nil {
 			scope.Log("parse_pst: %v", err)
 			return
@@ -216,7 +216,7 @@ func (self *PSTParser) Info(scope vfilter.Scope, typeMap *vfilter.TypeMap) *vfil
 		Name:     "parse_pst",
 		Doc:      "Parse a PST file and extract email data.",
 		ArgType:  typeMap.AddType(scope, &PSTParserArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
 	}
 }
 

@@ -24,6 +24,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"google.golang.org/protobuf/proto"
 	"www.velocidex.com/golang/velociraptor/actions"
 	"www.velocidex.com/golang/velociraptor/json"
@@ -34,6 +36,13 @@ import (
 	crypto_proto "www.velocidex.com/golang/velociraptor/crypto/proto"
 	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/responder"
+)
+
+var (
+	concurrencyControl = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "client_executor_concurrency",
+		Help: "The total number of queries running concurrently",
+	})
 )
 
 type Executor interface {
@@ -60,7 +69,7 @@ type Executor interface {
 	Nanny() *NannyService
 }
 
-// A concerete implementation of a client executor.
+// A concrete implementation of a client executor.
 
 type ClientExecutor struct {
 	client_id string
@@ -156,6 +165,11 @@ func (self *ClientExecutor) processRequestPlugin(
 		return
 	}
 
+	if req.ResumeTransactions != nil {
+		self.ResumeTransactions(ctx, config_obj, req)
+		return
+	}
+
 	if req.UpdateEventTable != nil {
 		self.event_manager.UpdateEventTable(
 			self.ctx, self.wg, config_obj,
@@ -206,6 +220,7 @@ func NewClientExecutor(
 		config_obj:   config_obj,
 		flow_manager: responder.NewFlowManager(ctx, config_obj, client_id),
 	}
+	self.concurrency.SetGauge(concurrencyControl)
 
 	// Install and initialize the event manager
 	self.event_manager = actions.NewEventTable(ctx, wg, config_obj)
@@ -241,7 +256,7 @@ func NewClientExecutor(
 				// The server sets both VQLClientAction and
 				// FlowRequest members on some messages for backwards
 				// compatibility. We strip the old VQLClientAction
-				// because we dont use it.
+				// because we don't use it.
 
 				// This message has VQLClientAction and no FlowRequest
 				// - we can not use it - it is for the old clients.

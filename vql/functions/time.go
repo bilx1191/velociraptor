@@ -148,17 +148,18 @@ type _Timestamp struct{}
 
 func (self _Timestamp) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "timestamp",
-		Doc:     "Convert from different types to a time.Time.",
-		ArgType: type_map.AddType(scope, _TimestampArg{}),
-		Version: 2,
+		Name:     "timestamp",
+		Doc:      "Convert from different types to a time.Time.",
+		ArgType:  type_map.AddType(scope, _TimestampArg{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		Version:  2,
 	}
 }
 
 func (self _Timestamp) Call(ctx context.Context, scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("timestamp", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "timestamp", args)()
 
 	arg := &_TimestampArg{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -176,7 +177,7 @@ func (self _Timestamp) Call(ctx context.Context, scope vfilter.Scope,
 	}
 
 	if arg.WinFileTime > 0 {
-		return time.Unix((arg.WinFileTime/10000000)-11644473600, 0).UTC()
+		return utils.WinFileTime(arg.WinFileTime)
 	}
 
 	if arg.String != "" {
@@ -444,10 +445,11 @@ type _TimestampFormat struct{}
 
 func (self _TimestampFormat) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "timestamp_format",
-		Doc:     "Format a timestamp into a string.",
-		ArgType: type_map.AddType(scope, _TimestampFormatArg{}),
-		Version: 1,
+		Name:     "timestamp_format",
+		Doc:      "Format a timestamp into a string.",
+		ArgType:  type_map.AddType(scope, _TimestampFormatArg{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		Version:  1,
 	}
 }
 
@@ -478,7 +480,7 @@ var (
 func (self _TimestampFormat) Call(ctx context.Context, scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("timestamp_format", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "timestamp_format", args)()
 
 	arg := &_TimestampFormatArg{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)

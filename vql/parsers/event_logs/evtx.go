@@ -24,8 +24,8 @@ import (
 	"www.velocidex.com/golang/evtx"
 	"www.velocidex.com/golang/velociraptor/accessors"
 	"www.velocidex.com/golang/velociraptor/acls"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/utils"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	vfilter "www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -38,6 +38,37 @@ type _ParseEvtxPluginArgs struct {
 	Workers   int64               `vfilter:"optional,field=workers,doc=If specified we use this many workers to parse the file in parallel (default 1)."`
 }
 
+// Get a resolver to expand event messages. The resolver is closed
+// when the root scope is destroyed.
+func getMessageResolver(
+	scope vfilter.Scope, database string) (evtx.MessageResolver, error) {
+	var resolver evtx.MessageResolver
+	var err error
+
+	if database != "" {
+		resolver, err = evtx.NewDBResolver(database)
+	} else {
+		// If the plugin did not specify a database, use the local
+		// resolver - On windows this will search DLLs for the messages.
+		resolver, err = evtx.GetNativeResolver(evtx.MessageResolverOpts{
+			LangPreferenceRegeExp: vql_subsystem.GetStringFromRow(
+				scope, scope, constants.EVTX_PREFERRED_LANG),
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// Close the db when we are done.
+	err = vql_subsystem.GetRootScope(scope).AddDestructor(resolver.Close)
+	if err != nil {
+		resolver.Close()
+		return nil, err
+	}
+
+	return resolver, nil
+}
+
 type _ParseEvtxPlugin struct{}
 
 func (self _ParseEvtxPlugin) Call(
@@ -48,7 +79,8 @@ func (self _ParseEvtxPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("parse_evtx", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "parse_evtx", args)()
+		defer utils.RecoverVQL(scope)
 
 		arg := &_ParseEvtxPluginArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -57,32 +89,23 @@ func (self _ParseEvtxPlugin) Call(
 			return
 		}
 
-		var resolver evtx.MessageResolver
 		if arg.Database != "" {
-			resolver, err = evtx.NewDBResolver(arg.Database)
-		} else {
-			// If the plugin did not specify a database, use the local
-			// resolver - On windows this will search DLLs for the messages.
-			resolver, err = evtx.GetNativeResolver()
+			err = vql_subsystem.CheckAccess(scope, acls.FILESYSTEM_READ)
+			if err != nil {
+				scope.Log("parse_evtx: %s", err.Error())
+				return
+			}
 		}
 
+		resolver, err := getMessageResolver(scope, arg.Database)
 		if err != nil {
 			scope.Log("parse_evtx: %s", err.Error())
 			return
 		}
 
-		// Close the db when we are done.
-		vql_subsystem.GetRootScope(scope).AddDestructor(resolver.Close)
-
 		for _, filename := range arg.Filenames {
 			func() {
 				defer utils.RecoverVQL(scope)
-
-				err := vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
-				if err != nil {
-					scope.Log("parse_evtx: %s", err)
-					return
-				}
 
 				accessor, err := accessors.GetAccessor(arg.Accessor, scope)
 				if err != nil {
@@ -128,7 +151,8 @@ func (self _ParseEvtxPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap
 		Name:     "parse_evtx",
 		Doc:      "Parses events from an EVTX file.",
 		ArgType:  type_map.AddType(scope, &_ParseEvtxPluginArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Version:  2,
 	}
 }
 
@@ -142,7 +166,7 @@ func (self _WatchEvtxPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("watch_evtx", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "watch_evtx", args)()
 
 		// Do not close output_chan - The event log service
 		// owns it and it will be closed by it.
@@ -153,9 +177,10 @@ func (self _WatchEvtxPlugin) Call(
 			return
 		}
 
-		err = vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
+		// Make sure we can actually read the files.
+		err = vql_subsystem.CheckAccess(scope, acls.FILESYSTEM_READ)
 		if err != nil {
-			scope.Log("watch_evtx: %s", err)
+			scope.Log("watch_evtx: %s", err.Error())
 			return
 		}
 
@@ -177,12 +202,22 @@ func (self _WatchEvtxPlugin) Call(
 		}
 
 		// Wait until the query is complete.
-		for event := range event_channel {
+		for {
 			select {
 			case <-ctx.Done():
 				return
 
-			case output_chan <- event:
+			case event, ok := <-event_channel:
+				if !ok {
+					return
+				}
+
+				select {
+				case <-ctx.Done():
+					return
+
+				case output_chan <- event:
+				}
 			}
 		}
 	}()
@@ -192,10 +227,13 @@ func (self _WatchEvtxPlugin) Call(
 
 func (self _WatchEvtxPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:     "watch_evtx",
-		Doc:      "Watch an EVTX file and stream events from it. ",
-		ArgType:  type_map.AddType(scope, &_ParseEvtxPluginArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Name:    "watch_evtx",
+		Doc:     "Watch an EVTX file and stream events from it. ",
+		ArgType: type_map.AddType(scope, &_ParseEvtxPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			Event().
+			Permissions(acls.FILESYSTEM_READ).Build(),
+		Version: 2,
 	}
 }
 

@@ -241,26 +241,6 @@ func (mr *MockAPIClientMockRecorder) CreateUser(arg0, arg1 interface{}, arg2 ...
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateUser", reflect.TypeOf((*MockAPIClient)(nil).CreateUser), varargs...)
 }
 
-// DefineSecret mocks base method.
-func (m *MockAPIClient) DefineSecret(arg0 context.Context, arg1 *proto0.SecretDefinition, arg2 ...grpc.CallOption) (*emptypb.Empty, error) {
-	m.ctrl.T.Helper()
-	varargs := []interface{}{arg0, arg1}
-	for _, a := range arg2 {
-		varargs = append(varargs, a)
-	}
-	ret := m.ctrl.Call(m, "DefineSecret", varargs...)
-	ret0, _ := ret[0].(*emptypb.Empty)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// DefineSecret indicates an expected call of DefineSecret.
-func (mr *MockAPIClientMockRecorder) DefineSecret(arg0, arg1 interface{}, arg2 ...interface{}) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	varargs := append([]interface{}{arg0, arg1}, arg2...)
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DefineSecret", reflect.TypeOf((*MockAPIClient)(nil).DefineSecret), varargs...)
-}
-
 // DeleteNotebook mocks base method.
 func (m *MockAPIClient) DeleteNotebook(arg0 context.Context, arg1 *proto0.NotebookMetadata, arg2 ...grpc.CallOption) (*emptypb.Empty, error) {
 	m.ctrl.T.Helper()
@@ -279,26 +259,6 @@ func (mr *MockAPIClientMockRecorder) DeleteNotebook(arg0, arg1 interface{}, arg2
 	mr.mock.ctrl.T.Helper()
 	varargs := append([]interface{}{arg0, arg1}, arg2...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteNotebook", reflect.TypeOf((*MockAPIClient)(nil).DeleteNotebook), varargs...)
-}
-
-// DeleteSecretDefinition mocks base method.
-func (m *MockAPIClient) DeleteSecretDefinition(arg0 context.Context, arg1 *proto0.SecretDefinition, arg2 ...grpc.CallOption) (*emptypb.Empty, error) {
-	m.ctrl.T.Helper()
-	varargs := []interface{}{arg0, arg1}
-	for _, a := range arg2 {
-		varargs = append(varargs, a)
-	}
-	ret := m.ctrl.Call(m, "DeleteSecretDefinition", varargs...)
-	ret0, _ := ret[0].(*emptypb.Empty)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// DeleteSecretDefinition indicates an expected call of DeleteSecretDefinition.
-func (mr *MockAPIClientMockRecorder) DeleteSecretDefinition(arg0, arg1 interface{}, arg2 ...interface{}) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	varargs := append([]interface{}{arg0, arg1}, arg2...)
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteSecretDefinition", reflect.TypeOf((*MockAPIClient)(nil).DeleteSecretDefinition), varargs...)
 }
 
 // DeleteSubject mocks base method.
@@ -339,6 +299,86 @@ func (mr *MockAPIClientMockRecorder) EstimateHunt(arg0, arg1 interface{}, arg2 .
 	mr.mock.ctrl.T.Helper()
 	varargs := append([]interface{}{arg0, arg1}, arg2...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EstimateHunt", reflect.TypeOf((*MockAPIClient)(nil).EstimateHunt), varargs...)
+}
+
+// FSDelete mocks base method.
+func (m *MockAPIClient) FSDelete(arg0 context.Context, arg1 *proto0.DataRequest, arg2 ...grpc.CallOption) (*proto0.DataRequest, error) {
+	m.ctrl.T.Helper()
+	varargs := []interface{}{arg0, arg1}
+	for _, a := range arg2 {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "FSDelete", varargs...)
+	ret0, _ := ret[0].(*proto0.DataRequest)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// FSDelete indicates an expected call of FSDelete.
+func (mr *MockAPIClientMockRecorder) FSDelete(arg0, arg1 interface{}, arg2 ...interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]interface{}{arg0, arg1}, arg2...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FSDelete", reflect.TypeOf((*MockAPIClient)(nil).FSDelete), varargs...)
+}
+
+// FSReadDir mocks base method.
+func (m *MockAPIClient) FSReadDir(arg0 context.Context, arg1 *proto0.DataRequest, arg2 ...grpc.CallOption) (*proto0.FSReadDirResponse, error) {
+	m.ctrl.T.Helper()
+	varargs := []interface{}{arg0, arg1}
+	for _, a := range arg2 {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "FSReadDir", varargs...)
+	ret0, _ := ret[0].(*proto0.FSReadDirResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// FSReadDir indicates an expected call of FSReadDir.
+func (mr *MockAPIClientMockRecorder) FSReadDir(arg0, arg1 interface{}, arg2 ...interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]interface{}{arg0, arg1}, arg2...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FSReadDir", reflect.TypeOf((*MockAPIClient)(nil).FSReadDir), varargs...)
+}
+
+// FSStat mocks base method.
+func (m *MockAPIClient) FSStat(arg0 context.Context, arg1 *proto0.DataRequest, arg2 ...grpc.CallOption) (*proto0.FSFileInfo, error) {
+	m.ctrl.T.Helper()
+	varargs := []interface{}{arg0, arg1}
+	for _, a := range arg2 {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "FSStat", varargs...)
+	ret0, _ := ret[0].(*proto0.FSFileInfo)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// FSStat indicates an expected call of FSStat.
+func (mr *MockAPIClientMockRecorder) FSStat(arg0, arg1 interface{}, arg2 ...interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]interface{}{arg0, arg1}, arg2...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FSStat", reflect.TypeOf((*MockAPIClient)(nil).FSStat), varargs...)
+}
+
+// FSWriteBuffer mocks base method.
+func (m *MockAPIClient) FSWriteBuffer(arg0 context.Context, arg1 *proto0.VFSFileBuffer, arg2 ...grpc.CallOption) (*proto0.FSWriteBufferResponse, error) {
+	m.ctrl.T.Helper()
+	varargs := []interface{}{arg0, arg1}
+	for _, a := range arg2 {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "FSWriteBuffer", varargs...)
+	ret0, _ := ret[0].(*proto0.FSWriteBufferResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// FSWriteBuffer indicates an expected call of FSWriteBuffer.
+func (mr *MockAPIClientMockRecorder) FSWriteBuffer(arg0, arg1 interface{}, arg2 ...interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]interface{}{arg0, arg1}, arg2...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FSWriteBuffer", reflect.TypeOf((*MockAPIClient)(nil).FSWriteBuffer), varargs...)
 }
 
 // GetArtifactFile mocks base method.
@@ -921,6 +961,26 @@ func (mr *MockAPIClientMockRecorder) GetUsers(arg0, arg1 interface{}, arg2 ...in
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetUsers", reflect.TypeOf((*MockAPIClient)(nil).GetUsers), varargs...)
 }
 
+// LSP mocks base method.
+func (m *MockAPIClient) LSP(arg0 context.Context, arg1 *proto0.LSPRequest, arg2 ...grpc.CallOption) (*proto0.LSPResponse, error) {
+	m.ctrl.T.Helper()
+	varargs := []interface{}{arg0, arg1}
+	for _, a := range arg2 {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "LSP", varargs...)
+	ret0, _ := ret[0].(*proto0.LSPResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LSP indicates an expected call of LSP.
+func (mr *MockAPIClientMockRecorder) LSP(arg0, arg1 interface{}, arg2 ...interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]interface{}{arg0, arg1}, arg2...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LSP", reflect.TypeOf((*MockAPIClient)(nil).LSP), varargs...)
+}
+
 // LabelClients mocks base method.
 func (m *MockAPIClient) LabelClients(arg0 context.Context, arg1 *proto0.LabelClientsRequest, arg2 ...grpc.CallOption) (*proto0.APIResponse, error) {
 	m.ctrl.T.Helper()
@@ -1221,6 +1281,26 @@ func (mr *MockAPIClientMockRecorder) RemoveNotebookAttachment(arg0, arg1 interfa
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveNotebookAttachment", reflect.TypeOf((*MockAPIClient)(nil).RemoveNotebookAttachment), varargs...)
 }
 
+// ResumeFlow mocks base method.
+func (m *MockAPIClient) ResumeFlow(arg0 context.Context, arg1 *proto0.ApiFlowRequest, arg2 ...grpc.CallOption) (*emptypb.Empty, error) {
+	m.ctrl.T.Helper()
+	varargs := []interface{}{arg0, arg1}
+	for _, a := range arg2 {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "ResumeFlow", varargs...)
+	ret0, _ := ret[0].(*emptypb.Empty)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ResumeFlow indicates an expected call of ResumeFlow.
+func (mr *MockAPIClientMockRecorder) ResumeFlow(arg0, arg1 interface{}, arg2 ...interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]interface{}{arg0, arg1}, arg2...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResumeFlow", reflect.TypeOf((*MockAPIClient)(nil).ResumeFlow), varargs...)
+}
+
 // RevertNotebookCell mocks base method.
 func (m *MockAPIClient) RevertNotebookCell(arg0 context.Context, arg1 *proto0.NotebookCellRequest, arg2 ...grpc.CallOption) (*proto0.NotebookCell, error) {
 	m.ctrl.T.Helper()
@@ -1261,6 +1341,26 @@ func (mr *MockAPIClientMockRecorder) Scheduler(arg0 interface{}, arg1 ...interfa
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Scheduler", reflect.TypeOf((*MockAPIClient)(nil).Scheduler), varargs...)
 }
 
+// SearchDocs mocks base method.
+func (m *MockAPIClient) SearchDocs(arg0 context.Context, arg1 *proto0.DocSearchRequest, arg2 ...grpc.CallOption) (*proto0.DocSearchResponses, error) {
+	m.ctrl.T.Helper()
+	varargs := []interface{}{arg0, arg1}
+	for _, a := range arg2 {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "SearchDocs", varargs...)
+	ret0, _ := ret[0].(*proto0.DocSearchResponses)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// SearchDocs indicates an expected call of SearchDocs.
+func (mr *MockAPIClientMockRecorder) SearchDocs(arg0, arg1 interface{}, arg2 ...interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]interface{}{arg0, arg1}, arg2...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SearchDocs", reflect.TypeOf((*MockAPIClient)(nil).SearchDocs), varargs...)
+}
+
 // SearchFile mocks base method.
 func (m *MockAPIClient) SearchFile(arg0 context.Context, arg1 *proto0.SearchFileRequest, arg2 ...grpc.CallOption) (*proto0.SearchFileResponse, error) {
 	m.ctrl.T.Helper()
@@ -1282,14 +1382,14 @@ func (mr *MockAPIClientMockRecorder) SearchFile(arg0, arg1 interface{}, arg2 ...
 }
 
 // SetArtifactFile mocks base method.
-func (m *MockAPIClient) SetArtifactFile(arg0 context.Context, arg1 *proto0.SetArtifactRequest, arg2 ...grpc.CallOption) (*proto0.APIResponse, error) {
+func (m *MockAPIClient) SetArtifactFile(arg0 context.Context, arg1 *proto0.SetArtifactRequest, arg2 ...grpc.CallOption) (*proto0.SetArtifactResponse, error) {
 	m.ctrl.T.Helper()
 	varargs := []interface{}{arg0, arg1}
 	for _, a := range arg2 {
 		varargs = append(varargs, a)
 	}
 	ret := m.ctrl.Call(m, "SetArtifactFile", varargs...)
-	ret0, _ := ret[0].(*proto0.APIResponse)
+	ret0, _ := ret[0].(*proto0.SetArtifactResponse)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }

@@ -12,16 +12,18 @@ package journal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/Velocidex/ordereddict"
 	"github.com/alitto/pond/v2"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/logging"
-	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/result_sets"
 	"www.velocidex.com/golang/velociraptor/services"
@@ -31,7 +33,7 @@ import (
 var (
 	notInitializedError = errors.New("Not initialized")
 
-	PushRowsToArtifactAsyncIsSynchrnous = false
+	PushRowsToArtifactAsyncIsSynchrnous = true
 )
 
 type JournalService struct {
@@ -46,19 +48,88 @@ type JournalService struct {
 	pool pond.Pool
 }
 
-func (self *JournalService) GetWatchers() []string {
+func (self *JournalService) GetWatchers() []artifact_modes.QueueName {
 	return self.qm.GetWatchers()
 }
 
 func (self *JournalService) publishWatchers(ctx context.Context) {
-	self.PushRowsToInternalEventArtifact(ctx, self.config_obj,
-		[]*ordereddict.Dict{ordereddict.NewDict().
-			Set("Events", self.GetWatchers())},
-		"Server.Internal.MasterRegistrations")
+	if self != nil && self.qm != nil {
+		self.PushRowsToArtifact(ctx, self.config_obj,
+			[]*ordereddict.Dict{ordereddict.NewDict().
+				Set("Events", self.GetWatchers())},
+			artifacts.MASTER_REGISTRATIONS.
+				WithSuperUser().
+				WithFrom("JournalService"))
+	}
 }
 
 func (self *JournalService) Watch(
-	ctx context.Context, queue_name string,
+	ctx context.Context, queue services.JournalOptions,
+	watcher_name string) (<-chan *ordereddict.Dict, func()) {
+
+	child_chan, closer := self.WatchQueue(
+		ctx, queue.Queue(), watcher_name)
+
+	// No filtering required
+	if queue.EventFilter == nil {
+		return child_chan, closer
+	}
+
+	// Filter each event
+	output_chan := make(chan *ordereddict.Dict)
+	sub_ctx, cancel := context.WithCancel(ctx)
+
+	go func() {
+		defer close(output_chan)
+		defer cancel()
+
+		for {
+			select {
+			case <-sub_ctx.Done():
+				return
+
+			case row, ok := <-child_chan:
+				if !ok {
+					return
+				}
+
+				// Extract the authorizing user from the row.
+				row_opts, err := queue.FromRow(row)
+				if err != nil {
+					logger := logging.GetLogger(self.config_obj,
+						&logging.FrontendComponent)
+					logger.Error("JournalService.Watch: %v", err)
+					continue
+				}
+
+				// Filter the row
+				err = row_opts.EventFilter(
+					row_opts, self.config_obj)
+				if err != nil {
+					logger := logging.GetLogger(self.config_obj,
+						&logging.FrontendComponent)
+					logger.Error("JournalService.Watch: %v", err)
+					continue
+				}
+
+				select {
+				case <-sub_ctx.Done():
+					return
+				case output_chan <- row:
+				}
+			}
+		}
+	}()
+
+	return output_chan, func() {
+		cancel()
+		closer()
+	}
+}
+
+func (self *JournalService) WatchQueue(
+	ctx context.Context,
+	queue_name artifact_modes.QueueName,
 	watcher_name string) (<-chan *ordereddict.Dict, func()) {
 
 	if self == nil || self.qm == nil {
@@ -74,15 +145,17 @@ func (self *JournalService) Watch(
 
 	logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
 	logger.Info("%s: Watching for events from %v", watcher_name, queue_name)
-	res, cancel := self.qm.Watch(ctx, queue_name, &api.QueueOptions{
-		OwnerName:            watcher_name,
-		DisableFileBuffering: disable_file_buffering,
-	})
+
+	child_chan, cancel := self.qm.Watch(
+		ctx, queue_name, &api.QueueOptions{
+			OwnerName:            watcher_name,
+			DisableFileBuffering: disable_file_buffering,
+		})
 
 	// Advertise new watchers
 	self.publishWatchers(ctx)
 
-	return res, func() {
+	return child_chan, func() {
 		cancel()
 
 		// Advertise that a watcher was removed.
@@ -164,19 +237,21 @@ func (self *JournalService) AppendJsonlToResultSet(
 	if err != nil {
 		return err
 	}
-	rs_writer.WriteJSONL(jsonl, uint64(row_count))
+	err = rs_writer.WriteJSONL(jsonl, uint64(row_count))
 	rs_writer.Close()
 
-	return nil
+	return err
 }
 
 func (self *JournalService) PushRowsToArtifactAsync(
-	ctx context.Context, config_obj *config_proto.Config, row *ordereddict.Dict,
-	artifact string) {
+	ctx context.Context, config_obj *config_proto.Config,
+	row *ordereddict.Dict,
+	opts services.JournalOptions) {
 
 	f := func() {
-		err := self.PushRowsToArtifact(ctx, config_obj, []*ordereddict.Dict{row},
-			artifact, "server", "")
+		err := self.PushRowsToArtifact(
+			ctx, config_obj, []*ordereddict.Dict{row}, opts)
+
 		if err != nil {
 			logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
 			logger.Error("<red>PushRowsToArtifactAsync</> %v", err)
@@ -187,7 +262,8 @@ func (self *JournalService) PushRowsToArtifactAsync(
 	// to prevent deadlocks because some of the tasks may also call
 	// the journal service to write asynchronously which they can not
 	// do when taking up a pool slot.
-	if self.pool.WaitingTasks() > 0 || PushRowsToArtifactAsyncIsSynchrnous {
+	if self.pool.WaitingTasks() > 0 ||
+		PushRowsToArtifactAsyncIsSynchrnous {
 		f()
 		return
 	}
@@ -197,86 +273,182 @@ func (self *JournalService) PushRowsToArtifactAsync(
 
 func (self *JournalService) Broadcast(
 	ctx context.Context, config_obj *config_proto.Config,
-	rows []*ordereddict.Dict, artifact, client_id, flows_id string) error {
+	rows []*ordereddict.Dict, opts services.JournalOptions) error {
 	if self == nil || self.qm == nil {
 		return notInitializedError
 	}
 
-	path_manager, err := artifacts.NewArtifactPathManager(ctx,
-		config_obj, client_id, flows_id, artifact)
+	mode, err := GetArtifactMode(ctx, config_obj, opts)
 	if err != nil {
 		return err
 	}
 
-	self.qm.Broadcast(path_manager, rows)
+	path_manager := artifacts.NewArtifactPathManagerWithMode(
+		config_obj, opts.ClientId, opts.FlowId, opts.ArtifactName, mode)
+
+	// Check the user is allowed to send the message in the first
+	// place and tag it with the authorizing username.
+	err = opts.TagRows(config_obj, rows)
+	if err != nil {
+		return err
+	}
+
+	self.qm.Broadcast(path_manager.GetQueueName(), rows)
 	return nil
 }
 
 func (self *JournalService) PushJsonlToArtifact(
 	ctx context.Context, config_obj *config_proto.Config,
-	jsonl []byte, row_count int, artifact, client_id, flows_id string) error {
-
-	path_manager, err := artifacts.NewArtifactPathManager(ctx,
-		config_obj, client_id, flows_id, artifact)
+	jsonl []byte, row_count int, opts services.JournalOptions) error {
+	mode, err := GetArtifactMode(ctx, config_obj, opts)
 	if err != nil {
 		return err
 	}
 
-	// Just a regular artifact, append to the existing result set.
-	if !path_manager.IsEvent() {
+	path_manager := artifacts.NewArtifactPathManagerWithMode(
+		config_obj, opts.ClientId, opts.FlowId, opts.ArtifactName, mode)
+
+	switch mode {
+	// Event artifacts are written directly to the queue manager
+	case artifact_modes.MODE_INTERNAL,
+		artifact_modes.MODE_CLIENT_EVENT,
+		artifact_modes.MODE_SERVER_EVENT:
+
+		if self == nil || self.qm == nil {
+			return errors.New("Filestore not initialized")
+		}
+
+		jsonl, err = opts.TagJsonl(config_obj, jsonl)
+		if err != nil {
+			return err
+		}
+
+		err := self.qm.PushEventJsonl(
+			path_manager, jsonl, row_count)
+		if err != nil {
+			return err
+		}
+
+		return nil
+
+		// Real artifacts are written to the filestore.
+	case artifact_modes.MODE_CLIENT,
+		artifact_modes.MODE_SERVER:
 		path, err := path_manager.GetPathForWriting()
 		if err != nil {
 			return err
 		}
-		return self.AppendJsonlToResultSet(config_obj, path, jsonl, row_count)
+
+		return self.AppendJsonlToResultSet(
+			config_obj, path, jsonl, row_count)
+
+	default:
+		return fmt.Errorf("Invalid mode %v for artifact %v",
+			mode, opts.ArtifactName)
+	}
+}
+
+func GetArtifactMode(
+	ctx context.Context, config_obj *config_proto.Config,
+	opts services.JournalOptions) (mode artifact_modes.ArtifactMode, err error) {
+
+	// Shortcut for hard coded options - we don't need to look up the
+	// artifact in the repository.
+	if artifact_modes.IsModeValid(opts.ArtifactType) {
+		return opts.ArtifactType, nil
 	}
 
-	// The Queue manager will manage writing event artifacts to a
-	// timed result set, including multi frontend synchronisation.
-	if self != nil && self.qm != nil {
-		return self.qm.PushEventJsonl(path_manager, jsonl, row_count)
+	mode, err = artifacts.GetArtifactMode(ctx, config_obj, opts.ArtifactName)
+	if err != nil {
+		return artifact_modes.MODE_INVALID, err
 	}
-	return errors.New("Filestore not initialized")
+
+	client_info_manager, err := services.GetClientInfoManager(config_obj)
+	if err != nil {
+		return artifact_modes.MODE_INVALID, err
+	}
+
+	switch mode {
+	case artifact_modes.MODE_CLIENT,
+		artifact_modes.MODE_CLIENT_EVENT:
+		err := client_info_manager.ValidateClientId(
+			opts.ClientId, !services.SERVER_OK)
+		if err != nil {
+			return mode, fmt.Errorf(
+				"Client ID invalid to write to a CLIENT artifact_type: %w",
+				err)
+		}
+
+	case artifact_modes.MODE_SERVER,
+		artifact_modes.MODE_SERVER_EVENT:
+		if opts.ClientId != constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
+			return mode, fmt.Errorf(
+				"Only servers can write to a %v artifact_type",
+				mode.String())
+		}
+
+	case artifact_modes.MODE_INTERNAL:
+		if opts.Username != constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
+			return mode, fmt.Errorf(
+				"Only servers can write to a %v artifact_type",
+				mode.String())
+		}
+
+	default:
+		return mode, fmt.Errorf(
+			"Invalid artifact_type %v", mode.String())
+	}
+
+	return mode, nil
 }
 
 func (self *JournalService) PushRowsToArtifact(
 	ctx context.Context, config_obj *config_proto.Config,
-	rows []*ordereddict.Dict, artifact, client_id, flows_id string) error {
+	rows []*ordereddict.Dict, opts services.JournalOptions) error {
 
-	path_manager, err := artifacts.NewArtifactPathManager(ctx,
-		config_obj, client_id, flows_id, artifact)
+	mode, err := GetArtifactMode(ctx, config_obj, opts)
 	if err != nil {
 		return err
 	}
 
-	// Just a regular artifact, append to the existing result set.
-	if !path_manager.IsEvent() {
+	path_manager := artifacts.NewArtifactPathManagerWithMode(
+		config_obj, opts.ClientId, opts.FlowId, opts.ArtifactName, mode)
+
+	switch mode {
+	// Event artifacts are written directly to the queue manager
+	case artifact_modes.MODE_INTERNAL,
+		artifact_modes.MODE_CLIENT_EVENT,
+		artifact_modes.MODE_SERVER_EVENT:
+		if self == nil || self.qm == nil {
+			return errors.New("Filestore not initialized")
+		}
+
+		err := opts.TagRows(config_obj, rows)
+		if err != nil {
+			return err
+		}
+
+		err = self.qm.PushEventRows(path_manager, rows)
+		if err != nil {
+			return err
+		}
+
+		return nil
+
+		// Real artifacts are written to the filestore.
+	case artifact_modes.MODE_CLIENT,
+		artifact_modes.MODE_SERVER:
 		path, err := path_manager.GetPathForWriting()
 		if err != nil {
 			return err
 		}
-		return self.AppendToResultSet(config_obj, path, rows,
-			services.JournalOptions{})
-	}
 
-	// The Queue manager will manage writing event artifacts to a
-	// timed result set, including multi frontend synchronisation.
-	if self != nil && self.qm != nil {
-		return self.qm.PushEventRows(path_manager, rows)
-	}
-	return errors.New("Filestore not initialized")
-}
+		return self.AppendToResultSet(config_obj, path, rows, opts)
 
-func (self *JournalService) PushRowsToInternalEventArtifact(
-	ctx context.Context, config_obj *config_proto.Config,
-	rows []*ordereddict.Dict, artifact string) error {
-
-	path_manager := artifacts.NewArtifactPathManagerWithMode(
-		config_obj, "server", "F.Monitoring", artifact, paths.INTERNAL)
-	if self != nil && self.qm != nil {
-		return self.qm.PushEventRows(path_manager, rows)
+	default:
+		return fmt.Errorf("Invalid mode %v for artifact %v",
+			mode, opts.ArtifactName)
 	}
-	return nil
 }
 
 func (self *JournalService) Start(config_obj *config_proto.Config) error {
@@ -288,7 +460,9 @@ func (self *JournalService) Start(config_obj *config_proto.Config) error {
 }
 
 func NewJournalService(
-	ctx context.Context, wg *sync.WaitGroup, config_obj *config_proto.Config) (services.JournalService, error) {
+	ctx context.Context,
+	wg *sync.WaitGroup,
+	config_obj *config_proto.Config) (services.JournalService, error) {
 	// Are we running on a minion frontend? If so we try to start
 	// our replication service.
 	if !services.IsMaster(config_obj) {
@@ -302,7 +476,9 @@ func NewJournalService(
 	service := &JournalService{
 		config_obj: config_obj,
 		locks:      make(map[string]*sync.Mutex),
-		pool:       pond.NewPool(100),
+		pool: pond.NewPool(100, pond.WithContext(ctx),
+			pond.WithQueueSize(2),
+			pond.WithoutPanicRecovery()),
 	}
 
 	qm, err := file_store.GetQueueManager(config_obj)

@@ -49,7 +49,6 @@ type FlowManager struct {
 
 	// These are old flows that are completed.
 	finished *cache.LRUCache
-	next_id  int
 
 	// Remember all the cancelled sessions so the ring buffer file can
 	// drop any messages for flows that were already cancelled.
@@ -148,6 +147,13 @@ func (self *FlowManager) IsCancelled(flow_id string) bool {
 
 	_, pres := self.cancelled[flow_id]
 	return pres
+}
+
+func (self *FlowManager) UnCancel(flow_id string) {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	delete(self.cancelled, flow_id)
 }
 
 func (self *FlowManager) Cancel(ctx context.Context, flow_id string) {

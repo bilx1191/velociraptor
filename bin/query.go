@@ -21,20 +21,17 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"log"
 	"os"
 	"time"
 
 	"github.com/Velocidex/ordereddict"
+	kingpin "github.com/alecthomas/kingpin/v2"
 	errors "github.com/go-errors/errors"
-	kingpin "gopkg.in/alecthomas/kingpin.v2"
-	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/executor/throttler"
 	"www.velocidex.com/golang/velociraptor/file_store/csv"
-	"www.velocidex.com/golang/velociraptor/grpc_client"
 	"www.velocidex.com/golang/velociraptor/json"
 	logging "www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/reporting"
@@ -61,13 +58,13 @@ var (
 		"timeout", "Time collection out after this many seconds.").
 		Default("0").Float64()
 
-	query_org_id = query.Flag(
-		"org", "The Org ID to target with this query").
-		Default("root").String()
-
 	query_command_collect_cpu_limit = query.Flag(
 		"cpu_limit", "A number between 0 to 100 representing maximum CPU utilization.").
 		Default("0").Float64()
+
+	query_command_minion_mode = query.Flag(
+		"minion_mode", "Run the query in minion mode: Some functions will delegate to the API but most will run locally").
+		Bool()
 
 	format = query.Flag("format", "Output format to use (text,json,csv,jsonl).").
 		Default("json").Enum("text", "json", "csv", "jsonl")
@@ -98,7 +95,7 @@ func outputJSON(ctx context.Context,
 	out io.Writer) error {
 	for result := range vfilter.GetResponseChannel(
 		vql, ctx, scope,
-		vql_subsystem.MarshalJsonIndent(scope),
+		vql_subsystem.MarshalJsonIndentIgnoreEmpty(scope),
 		10, *max_wait) {
 		_, err := out.Write(result.Payload)
 		if err != nil {
@@ -159,112 +156,6 @@ func outputCSV(ctx context.Context,
 	return nil
 }
 
-func doRemoteQuery(
-	config_obj *config_proto.Config, format string, org_id string,
-	queries []string, env *ordereddict.Dict) error {
-
-	logging.DisableLogging()
-
-	ctx, cancel := install_sig_handler()
-	defer cancel()
-
-	// Make a remote query using the API - we better have user API
-	// credentials in the config file.
-	client, closer, err := grpc_client.Factory.GetAPIClient(
-		ctx, grpc_client.API_User, config_obj)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = closer() }()
-
-	logger := logging.GetLogger(config_obj, &logging.ToolComponent)
-
-	request := &actions_proto.VQLCollectorArgs{
-		OrgId:    org_id,
-		MaxRow:   1000,
-		MaxWait:  1,
-		CpuLimit: float32(*query_command_collect_cpu_limit),
-		Timeout:  uint64(*query_command_collect_timeout),
-	}
-
-	if env != nil {
-		for _, k := range env.Keys() {
-			v, ok := env.GetString(k)
-			if ok {
-				request.Env = append(request.Env, &actions_proto.VQLEnv{
-					Key: k, Value: v})
-			}
-		}
-	}
-
-	for _, query := range queries {
-		request.Query = append(request.Query,
-			&actions_proto.VQLRequest{VQL: query})
-	}
-	stream, err := client.Query(context.Background(), request)
-	if err != nil {
-		return err
-	}
-
-	for {
-		response, err := stream.Recv()
-		if response == nil && err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-
-		if response.Log != "" {
-			logger.Info(response.Log)
-			continue
-		}
-
-		json_response := response.Response
-		if json_response == "" {
-			json_response = response.JSONLResponse
-		}
-
-		rows, err := utils.ParseJsonToDicts([]byte(json_response))
-		if err != nil {
-			return err
-		}
-
-		switch format {
-		case "text":
-			vfilter_rows := make([]vfilter.Row, 0, len(rows))
-			for _, row := range rows {
-				vfilter_rows = append(vfilter_rows, row)
-			}
-
-			scope := vql_subsystem.MakeScope()
-			table := reporting.OutputRowsToTable(scope, vfilter_rows, os.Stdout)
-			table.Render()
-
-		case "json":
-			fmt.Println(string(json.MustMarshalIndent(rows)))
-
-		case "jsonl":
-			for _, row := range rows {
-				fmt.Println(json.MustMarshalString(row))
-			}
-
-		case "csv":
-			scope := vql_subsystem.MakeScope()
-
-			csv_writer := csv.GetCSVAppender(config_obj,
-				scope, &StdoutWrapper{os.Stdout},
-				csv.WriteHeaders, json.DefaultEncOpts())
-			defer csv_writer.Close()
-
-			for _, row := range rows {
-				csv_writer.Write(row)
-			}
-		}
-	}
-	return nil
-}
-
 func doQuery() error {
 	logging.DisableLogging()
 
@@ -281,15 +172,22 @@ func doQuery() error {
 		config_obj.Services.Label = true
 	}
 
-	ctx, cancel := install_sig_handler()
+	ctx, cancel := Install_sig_handler()
 	defer cancel()
 
-	sm, err := startup.StartToolServices(ctx, config_obj)
-	defer sm.Close()
+	// Enable minion VQL mode if needed
+	if *query_command_minion_mode {
+		err = installMinionMode(ctx, config_obj)
+		if err != nil {
+			return err
+		}
+	}
 
+	sm, err := startup.StartToolServices(ctx, config_obj)
 	if err != nil {
 		return err
 	}
+	defer sm.Close()
 
 	env := ordereddict.NewDict()
 	for k, v := range *env_map {
@@ -304,7 +202,7 @@ func doQuery() error {
 			if err != nil {
 				return fmt.Errorf("While opening query file %v: %w", q, err)
 			}
-			data, err := ioutil.ReadAll(fd)
+			data, err := utils.ReadAllWithLimit(fd, constants.MAX_MEMORY)
 			if err != nil {
 				return fmt.Errorf("While opening query file %v: %w", q, err)
 			}
@@ -317,16 +215,16 @@ func doQuery() error {
 		logging.GetLogger(config_obj, &logging.ToolComponent).
 			Info("API Client configuration loaded - will make gRPC connection.")
 		return doRemoteQuery(
-			config_obj, *format, *query_org_id, vql_queries, env)
+			config_obj, *format, *org_id, vql_queries, env)
 	}
 
-	if *query_org_id != "" {
+	if *org_id != "" {
 		org_manager, err := services.GetOrgManager()
 		if err != nil {
 			return err
 		}
 
-		org_config_obj, err := org_manager.GetOrgConfig(*query_org_id)
+		org_config_obj, err := org_manager.GetOrgConfig(*org_id)
 		if err != nil {
 			return err
 		}
@@ -379,13 +277,16 @@ func doQuery() error {
 
 		// When the scope is destroyed store it in the file again.
 		if !*do_not_update {
-			scope.AddDestructor(func() {
+			err := scope.AddDestructor(func() {
 				err := storeScopeInFile(*scope_file, scope)
 				if err != nil {
 					scope.Log("Storing scope in %v: %v",
 						*scope_file, err)
 				}
 			})
+			if err != nil {
+				return err
+			}
 		}
 
 	}
@@ -402,7 +303,7 @@ func doQuery() error {
 				timed_cancel()
 			case <-timed_ctx.Done():
 				scope.Log("collect: <red>Timeout Error:</> Collection timed out after %v",
-					time.Now().Sub(start))
+					time.Since(start))
 				// Cancel the main context.
 				cancel()
 				timed_cancel()
@@ -415,7 +316,11 @@ func doQuery() error {
 	t, closer := throttler.NewThrottler(
 		ctx, scope, config_obj, 0, *query_command_collect_cpu_limit, 0)
 	scope.SetThrottler(t)
-	scope.AddDestructor(closer)
+	err = scope.AddDestructor(closer)
+	if err != nil {
+		closer()
+		return err
+	}
 
 	out_fd := os.Stdout
 	if *output_file != "" {
@@ -429,7 +334,7 @@ func doQuery() error {
 
 	start_time := time.Now()
 	defer func() {
-		scope.Log("Completed query in %v", time.Now().Sub(start_time))
+		scope.Log("Completed query in %v", time.Since(start_time))
 	}()
 
 	if *trace_vql_flag {

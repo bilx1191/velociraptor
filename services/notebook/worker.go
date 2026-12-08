@@ -102,13 +102,17 @@ func (self *NotebookWorker) ProcessUpdateRequest(
 	defer tmpl.Close()
 
 	tmpl.SetEnv("NotebookId", in.NotebookId)
+	tmpl.SetEnv("NotebookCellId", in.CellId)
 
 	// Throttle the notebook accordingly.
 	tmpl.Scope.SetContext(constants.SCOPE_QUERY_NAME,
 		fmt.Sprintf("Notebook %v", in.NotebookId))
 	t, closer := throttler.NewThrottler(ctx, tmpl.Scope, config_obj, 0, 0, 0)
 	tmpl.Scope.SetThrottler(t)
-	tmpl.Scope.AddDestructor(closer)
+	err = tmpl.Scope.AddDestructor(closer)
+	if err != nil {
+		return nil, err
+	}
 
 	// Register a progress reporter so we can monitor how the
 	// template rendering is going.
@@ -260,7 +264,10 @@ func (self *NotebookWorker) updateCellContents(
 		error_cell.Calculating = false
 		error_cell.Error = err.Error()
 
-		store.SetNotebookCell(notebook_id, error_cell)
+		err1 := store.SetNotebookCell(notebook_id, error_cell)
+		if err1 != nil {
+			return nil, err1
+		}
 
 		return error_cell, fmt.Errorf("%w: While rendering notebook cell: %v",
 			utils.InlineError, err)
@@ -410,24 +417,9 @@ func (self *NotebookWorker) RegisterWorker(
 		return err
 	}
 
-	var priority int64
-	if config_obj.Defaults != nil {
-		priority = config_obj.Defaults.NotebookWorkerPriority
-	}
-
-	if services.IsMinion(config_obj) {
-		// By default minion workers have lower priority if not
-		// specified to keep the default running notebook processing
-		// on the master.
-		priority = -10
-		if config_obj.Minion != nil &&
-			config_obj.Minion.NotebookWorkerPriority != 0 {
-			priority = config_obj.Minion.NotebookWorkerPriority
-		}
-	}
-
 	queue := "Notebook"
-	job_chan, err := scheduler.RegisterWorker(ctx, queue, name, int(priority))
+	job_chan, err := scheduler.RegisterWorker(
+		ctx, queue, name, services.GetWorkerPriority(config_obj))
 	if err != nil {
 		return err
 	}
@@ -460,7 +452,7 @@ func (self *NotebookWorker) RegisterWorker(
 
 			// run the query in the correct ORG. We assume ACL
 			// checks occur in the GUI so we can only receive
-			// valid requrests here.
+			// valid requests here.
 			org_config_obj, err := org_manager.GetOrgConfig(job.OrgId)
 			if err != nil {
 				job.Done("", err)
@@ -491,8 +483,6 @@ func (self *NotebookWorker) RegisterWorker(
 			job.Done(string(serialized), err)
 		}
 	}
-
-	return nil
 }
 
 type WorkerPool struct {
@@ -539,16 +529,8 @@ func (self *NotebookManager) Start(
 
 	// Start a few local workers for notebooks. This also limits
 	// concurrency on notebook processing.
-	local_workers := int64(1)
-	if config_obj.Defaults.NotebookNumberOfLocalWorkers != 0 {
-		local_workers = config_obj.Defaults.NotebookNumberOfLocalWorkers
-	}
-	if services.IsMinion(config_obj) && config_obj.Minion != nil &&
-		config_obj.Minion.NotebookNumberOfLocalWorkers > 0 {
-		local_workers = config_obj.Minion.NotebookNumberOfLocalWorkers
-	}
-
-	_, err := NewWorkerPool(ctx, config_obj, local_workers)
+	_, err := NewWorkerPool(ctx, config_obj,
+		services.GetLocalWorkers(config_obj))
 	return err
 }
 

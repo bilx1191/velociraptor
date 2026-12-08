@@ -17,9 +17,12 @@ import (
 	"www.velocidex.com/golang/velociraptor/services/notebook"
 	"www.velocidex.com/golang/velociraptor/services/scheduler"
 	"www.velocidex.com/golang/velociraptor/utils"
+	"www.velocidex.com/golang/velociraptor/utils/rand"
 	"www.velocidex.com/golang/velociraptor/vtesting"
 	"www.velocidex.com/golang/velociraptor/vtesting/assert"
 	"www.velocidex.com/golang/velociraptor/vtesting/goldie"
+
+	_ "www.velocidex.com/golang/velociraptor/vql/parsers"
 )
 
 var (
@@ -38,6 +41,10 @@ parameters:
 - name: StringArg
   type: string
   default: "This is a test"
+
+column_types:
+  - name: TypedColumn
+    type: integer
 
 # This will actually get this URL below.
 tools:
@@ -66,6 +73,8 @@ sources:
 type NotebookManagerTestSuite struct {
 	test_utils.TestSuite
 	closer func()
+
+	client_id string
 }
 
 func (self *NotebookManagerTestSuite) SetupTest() {
@@ -93,6 +102,14 @@ func (self *NotebookManagerTestSuite) SetupTest() {
 
 	// Create an administrator user
 	err := services.GrantRoles(self.ConfigObj, "admin", []string{"administrator"})
+	assert.NoError(self.T(), err)
+
+	client_info_manager, err := services.GetClientInfoManager(self.ConfigObj)
+	assert.NoError(self.T(), err)
+	err = client_info_manager.Set(self.Ctx, &services.ClientInfo{
+		&actions_proto.ClientInfo{
+			ClientId: self.client_id,
+		}})
 	assert.NoError(self.T(), err)
 }
 
@@ -138,6 +155,7 @@ func (self *NotebookManagerTestSuite) _TestNotebookManagerUpdateCell(r *assert.R
 	assert.Equal(r, notebook.CellMetadata[0].CurrentVersion, "03")
 	assert.Equal(r, notebook.CellMetadata[0].AvailableVersions, []string{"03"})
 
+	notebook.Version = 0
 	golden.Set("Notebook Metadata", notebook)
 
 	// Now update the cell to some markdown
@@ -150,6 +168,7 @@ func (self *NotebookManagerTestSuite) _TestNotebookManagerUpdateCell(r *assert.R
 		})
 	assert.NoError(r, err)
 
+	cell.Version = 0
 	golden.Set("Markdown Cell", cell)
 
 	cell, err = notebook_manager.UpdateNotebookCell(self.Ctx, notebook,
@@ -171,12 +190,14 @@ func (self *NotebookManagerTestSuite) _TestNotebookManagerUpdateCell(r *assert.R
 
 	// The cell that is returned from the UpdateNotebookCell contains
 	// all the data.
+	cell.Version = 0
 	golden.Set("VQL Cell", cell)
 
 	// The notebook itself should only contain summary cells.
 	new_notebook, err := notebook_manager.GetNotebook(
 		self.Ctx, notebook.NotebookId, services.DO_NOT_INCLUDE_UPLOADS)
 	assert.NoError(r, err)
+	new_notebook.Version = 0
 	golden.Set("Full Notebook after update", new_notebook)
 
 	result := normalizeOutput(json.MustMarshalIndent(golden))
@@ -276,6 +297,8 @@ func (self *NotebookManagerTestSuite) _TestNotebookFromTemplate(r *assert.R) {
 		}
 	}
 
+	notebook.Version = 0
+	cell.Version = 0
 	golden := ordereddict.NewDict().
 		Set("Notebook", notebook).
 		Set("Cell", cell)
@@ -300,6 +323,7 @@ func (self *NotebookManagerTestSuite) _TestNotebookFromTemplate(r *assert.R) {
 		}
 	}
 
+	updated_notebook.Version = 0
 	golden.Set("UpdatedNotebook", updated_notebook)
 
 	// Cell must be recalculated to pick up new env
@@ -313,6 +337,7 @@ func (self *NotebookManagerTestSuite) _TestNotebookFromTemplate(r *assert.R) {
 		})
 	assert.NoError(self.T(), err)
 
+	updated_cell.Version = 0
 	golden.Set("UpdatedCell", updated_cell)
 
 	// Remove things that may change
@@ -401,5 +426,8 @@ sources:
 }
 
 func TestNotebookManager(t *testing.T) {
-	suite.Run(t, &NotebookManagerTestSuite{})
+	defer rand.DisableRand()()
+	suite.Run(t, &NotebookManagerTestSuite{
+		client_id: "C.1235",
+	})
 }

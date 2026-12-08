@@ -1,15 +1,20 @@
-//go:build windows && cgo && amd64
-// +build windows,cgo,amd64
+//go:build windows && cgo && (amd64 || arm64)
+// +build windows
+// +build cgo
+// +build amd64 arm64
 
 package etw
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Velocidex/etw"
+	"github.com/Velocidex/ordereddict"
+	"github.com/Velocidex/ttlcache/v2"
 	"golang.org/x/sys/windows"
 	"www.velocidex.com/golang/velociraptor/utils"
 	"www.velocidex.com/golang/vfilter"
@@ -24,8 +29,8 @@ type Registration struct {
 
 // A Session context manages an ETW session:
 
-// 1. It can accomodate multiple registrations on multiple GUIDs.
-// 2. It can also accomodate multiple watchers on the same GUID.
+// 1. It can accommodate multiple registrations on multiple GUIDs.
+// 2. It can also accommodate multiple watchers on the same GUID.
 // 3. As GUIDs are added or removes the session is manipulated to add/remove providers.
 // 4. When there are no more providers, we can close the session.
 // 5. If there are newer registrations, we can open the session again.
@@ -52,6 +57,25 @@ type SessionContext struct {
 	is_kernel_trace bool
 
 	kernel_info_manager *etw.KernelInfoManager
+
+	process_metadata *ttlcache.Cache
+}
+
+func NewSessionContext(name string, options ETWOptions) *SessionContext {
+	res := &SessionContext{
+		name:             name,
+		registrations:    make(map[string]*Registration),
+		rundown_options:  options.RundownOptions,
+		process_metadata: ttlcache.NewCache(),
+	}
+
+	_ = res.process_metadata.SetTTL(time.Minute)
+	res.process_metadata.SetCacheSizeLimit(1000)
+	return res
+}
+
+func (self *SessionContext) Close() {
+	self.process_metadata.Close()
 }
 
 // Handle is used to track all watchers. We write the event on to the
@@ -79,17 +103,23 @@ func (self *Handle) Close() {
 	self.closed = true
 
 	self.cancel()
-	close(self.output_chan)
+	select {
+	case <-self.ctx.Done():
+		return
+
+	default:
+		close(self.output_chan)
+	}
 }
 
 // Try to send but skip closed handles.
 func (self *Handle) Send(event *etw.Event) {
 	self.mu.Lock()
-	defer self.mu.Unlock()
-
 	if self.closed {
+		self.mu.Unlock()
 		return
 	}
+	self.mu.Unlock()
 
 	select {
 	case <-self.ctx.Done():
@@ -106,7 +136,7 @@ func NewHandle(ctx context.Context,
 		ctx:         subctx,
 		cancel:      cancel,
 		id:          utils.GetId(),
-		output_chan: make(chan vfilter.Row),
+		output_chan: make(chan vfilter.Row, 100),
 		scope:       scope,
 		guid:        guid,
 	}
@@ -201,7 +231,15 @@ func (self *SessionContext) _Session(
 	go func() {
 		defer self.wg.Done()
 
-		err := self.session.Process()
+		self.mu.Lock()
+		session := self.session
+		self.mu.Unlock()
+
+		if session == nil {
+			return
+		}
+
+		err := session.Process()
 		if err != nil {
 			scope.Log("etw: Can not start session %v: %v", self.name, err)
 		}
@@ -264,26 +302,66 @@ func (self *SessionContext) kernelInfoManager() *etw.KernelInfoManager {
 	return self.kernel_info_manager
 }
 
-func (self *SessionContext) enrichEvent(guid string, e *etw.Event) {
-	switch guid {
-	// Microsoft-Windows-Kernel-File
-	// We resolve the paths into filesystem names instead of kernel paths.
-	case "{EDD08927-9CC4-4E65-B970-C2560FB5C289}":
-		props := e.Props()
-		filename, ok := props.GetString("FileName")
-		if ok {
-			props.Set("FileName", self.kernelInfoManager().NormalizeFilename(filename))
+func fixInt(props *ordereddict.Dict, field string) {
+	value_str, ok := props.GetString(field)
+	if ok {
+		value, err := strconv.ParseInt(value_str, 0, 64)
+		if err == nil {
+			props.Update(field, value)
 		}
-
-		// Microsoft-Windows-Kernel-Process
-	case "{22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716}":
-		props := e.Props()
-		filename, ok := props.GetString("ImageName")
-		if ok {
-			props.Set("ImageName", self.kernelInfoManager().NormalizeFilename(filename))
-		}
-
 	}
+}
+
+func (self *SessionContext) fixFilename(
+	props *ordereddict.Dict, field string) {
+	filename, ok := props.GetString(field)
+	if ok {
+		props.Update(field, self.kernelInfoManager().
+			NormalizeFilename(filename))
+	}
+}
+
+func (self *SessionContext) getProcessMetadata(
+	props *ordereddict.Dict) *ordereddict.Dict {
+	pid, pres := props.GetInt64("ProcessId")
+	if pres {
+		PidStr := strconv.FormatInt(pid, 10)
+		process_info, err := self.process_metadata.Get(PidStr)
+		if err != nil || process_info == nil {
+			process_info = ordereddict.NewDict()
+			self.process_metadata.Set(PidStr, process_info)
+		}
+		return process_info.(*ordereddict.Dict)
+	}
+	return nil
+}
+
+func (self *SessionContext) enrichEvent(guid string, e *etw.Event) {
+	props := e.Props()
+	fixInt(props, "ProcessId")
+	fixInt(props, "ParentId")
+
+	// Try to resolve filenames into normal paths from kernel paths.
+	self.fixFilename(props, "FileName")
+
+	// Special handling for various providers.
+
+	// Currently no special handling.
+	/*
+		switch guid {
+		// Microsoft-Windows-Kernel-File
+		// We resolve the paths into filesystem names instead of kernel paths.
+		case "{EDD08927-9CC4-4E65-B970-C2560FB5C289}":
+
+			// "KernelEventType":"LoadImage"
+		case "{2CB15D1D-5FC1-11D2-ABE1-00A0C911F518}":
+
+		case "{3D6FA8D0-FE05-11D0-9DDA-00C04FD7BA7C}":
+
+			// Microsoft-Windows-Kernel-Process
+		case "{22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716}":
+		}
+	*/
 }
 
 func (self *SessionContext) Stats() []ProviderStat {
@@ -312,7 +390,7 @@ func (self *SessionContext) Stats() []ProviderStat {
 
 // Check the new options to see if they are compatible with the
 // existing session. If not we need to update the session to cover
-// the comabined options for old watchers and new watchers.
+// the combined options for old watchers and new watchers.
 func (self *SessionContext) ensureOptionsValid(
 	scope vfilter.Scope, registration *Registration) (err error) {
 	if self.is_kernel_trace {
@@ -450,7 +528,7 @@ func (self *SessionContext) DeregisterHandle(
 	if err == nil {
 		err := session.UnsubscribeFromProvider(guid)
 		if err != nil {
-			scope.Log("ERROR:etw: failed to disable provider; %w", err)
+			scope.Log("ERROR:etw: failed to disable provider; %v", err)
 		}
 	}
 

@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"time"
 
 	"github.com/Velocidex/ordereddict"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
@@ -39,7 +40,7 @@ func (self *FormatFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("format", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "format", args)()
 
 	arg := &FormatArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -63,14 +64,24 @@ func (self *FormatFunction) Call(ctx context.Context,
 			}
 		}
 	}
+
+	// Formatting a timestamp should emit it as UTC
+	for idx, value := range format_args {
+		switch t := value.(type) {
+		case time.Time:
+			format_args[idx] = t.UTC().Format(time.RFC3339)
+		}
+	}
+
 	return fmt.Sprintf(arg.Format, format_args...)
 }
 
 func (self FormatFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "format",
-		Doc:     "Format one or more items according to a format string.",
-		ArgType: type_map.AddType(scope, &FormatArgs{}),
+		Name:     "format",
+		Doc:      "Format one or more items according to a format string.",
+		ArgType:  type_map.AddType(scope, &FormatArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 

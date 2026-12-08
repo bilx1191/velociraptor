@@ -23,8 +23,9 @@ package main
 
 import (
 	"bytes"
-	"errors"
+	"context"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"os"
 	"path"
@@ -37,12 +38,16 @@ import (
 
 	"github.com/Masterminds/semver/v3"
 	"github.com/Velocidex/fileb0x/runner"
+	"github.com/Velocidex/ordereddict"
 	"github.com/magefile/mage/mg"
 	"github.com/magefile/mage/sh"
-	"gopkg.in/yaml.v2"
+	"www.velocidex.com/golang/velociraptor/build"
 	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/json"
+	"www.velocidex.com/golang/velociraptor/utils/yaml"
 )
+
+// Run with DEBUG=1 environment variable to see more debug messages.
 
 var (
 	assets = []string{
@@ -54,16 +59,25 @@ var (
 
 	index_template = "gui/velociraptor/build/index.html"
 
-	// apt-get install gcc-mingw-w64-x86-64
-	mingw_xcompiler = "x86_64-w64-mingw32-gcc"
+	musl_xcompiler = "musl-gcc"
+	name           = "velociraptor"
+	version        = "v" + constants.VERSION
 
-	// apt-get install gcc-mingw-w64
-	mingw_xcompiler_32 = "i686-w64-mingw32-gcc"
-	musl_xcompiler     = "musl-gcc"
-	name               = "velociraptor"
-	version            = "v" + constants.VERSION
-	base_tags          = " server_vql extras "
+	// https://github.com/googleapis/google-cloud-go/issues/11448
+	// google cloud suddenly increased its dependency size by about
+	// 20mb without warning. This little documented tag is used to
+	// remove useless bloat.
+	base_tags = " velomain server_vql extras disable_grpc_modules goexperiment.nojsonv2 "
+
+	// Where we store the toolchains and package caches
+	toolchain_dir     = "./build/toolchain"
+	package_cache_dir = "./build/packages"
 )
+
+func ReadAllWithLimit(
+	fd io.Reader, limit int) ([]byte, error) {
+	return ioutil.ReadAll(io.LimitReader(fd, int64(limit)))
+}
 
 type Builder struct {
 	goos          string
@@ -75,6 +89,7 @@ type Builder struct {
 	cc            string
 
 	disable_cgo bool
+	sumo        bool
 
 	debug_build bool
 
@@ -84,20 +99,16 @@ type Builder struct {
 	extra_name string
 }
 
-func (self *Builder) Name() string {
-	if self.filename != "" {
-		return self.filename
-	}
+func (self Builder) Name() string {
 
-	if self.goos == "windows" {
-		self.extension = ".exe"
-	}
-
-	name := fmt.Sprintf("%s-%s-%s-%s%s",
+	name := fmt.Sprintf("%s-%s-%s-%s",
 		name, version,
 		self.goos,
-		self.arch,
-		self.extension)
+		self.arch)
+
+	if self.sumo {
+		name += "-sumo"
+	}
 
 	if self.disable_cgo {
 		name += "-nocgo"
@@ -105,41 +116,60 @@ func (self *Builder) Name() string {
 
 	name += self.extra_name
 
+	if self.filename != "" {
+		name = self.filename
+	}
+
+	// Windows has to have the .exe extension at the end.
+	if self.goos == "windows" {
+		name += ".exe"
+	}
+
 	return name
 }
 
 func (self *Builder) Env() map[string]string {
-	env := make(map[string]string)
+	env := ordereddict.NewDict()
 
-	env["GOOS"] = self.goos
-	env["GOARCH"] = self.arch
+	env.Set("GOOS", self.goos)
+	env.Set("GOARCH", self.arch)
 
 	if self.disable_cgo {
-		env["CGO_ENABLED"] = "0"
+		env.Set("CGO_ENABLED", "0")
 	} else {
-		env["CGO_ENABLED"] = "1"
+		env.Set("CGO_ENABLED", "1")
 	}
 
-	// If we are cross compiling, set the right compiler.
-	if (runtime.GOOS == "linux" || runtime.GOOS == "darwin") &&
-		self.goos == "windows" {
-
-		if self.arch == "amd64" {
-			if mingwxcompiler_exists() {
-				env["CC"] = mingw_xcompiler
-			}
-		} else {
-			if mingwxcompiler32_exists() {
-				env["CC"] = mingw_xcompiler_32
-			}
-		}
-	}
-
+	// This is a cross compiled target
 	if self.cc != "" {
-		env["CC"] = self.cc
+		env.Set("CC", self.cc)
 	}
-	fmt.Printf("Build Environment: %v\n", json.MustMarshalString(env))
-	return env
+	fmt.Printf("Build Environment: %v\n",
+		json.MustMarshalString(env))
+
+	res := make(map[string]string)
+	for _, item := range env.Items() {
+		res[item.Key] = item.Value.(string)
+	}
+
+	return res
+}
+
+func (self *Builder) tags() string {
+	tags := base_tags + self.extra_tags
+	if self.sumo {
+		tags += " sumo aws "
+	}
+	return tags
+}
+
+func (self Builder) ldflags() string {
+	basic_flags := "-w -s "
+	if self.debug_build {
+		basic_flags = ""
+	}
+
+	return basic_flags + self.extra_ldflags + flags()
 }
 
 func (self Builder) Run() error {
@@ -152,18 +182,13 @@ func (self Builder) Run() error {
 		return err
 	}
 
-	basic_flags := "-w -s "
-	if self.debug_build {
-		basic_flags = ""
-	}
-
-	tags := base_tags + self.extra_tags
 	args := []string{
 		"build",
+		// Uncomment this to force a rebuild.
+		// "-a",
 		"-o", filepath.Join("output", self.Name()),
-		"-tags", tags,
-		"-ldflags= " + basic_flags +
-			self.extra_ldflags + flags(),
+		"-tags", self.tags(),
+		"-ldflags= " + self.ldflags(),
 	}
 	args = append(args, self.extra_flags...)
 	args = append(args, "./bin/")
@@ -181,14 +206,15 @@ func Auto() error {
 func AutoDev() error {
 	return Builder{goos: runtime.GOOS,
 		arch:        runtime.GOARCH,
-		extra_tags:  " yara ",
+		extra_tags:  " yara dev ",
+		sumo:        true,
 		filename:    "velociraptor",
 		extra_flags: []string{"-race"}}.Run()
 }
 
 // Build all the release versions. Darwin we build separately on a
 // Mac.
-func Release() error {
+func Release(ctx context.Context) error {
 	err := Clean()
 	if err != nil {
 		return err
@@ -199,7 +225,7 @@ func Release() error {
 		return err
 	}
 
-	err = UpdateVersionInfo()
+	err = build.UpdateVersionInfo()
 	if err != nil {
 		return err
 	}
@@ -210,25 +236,27 @@ func Release() error {
 	}
 
 	if runtime.GOOS == "linux" {
+		// Build all these targets in the Linux release.
 		err := Linux()
 		if err != nil {
 			return err
 		}
 
-		if mingwxcompiler_exists() {
-			err := Windows()
-			if err != nil {
-				return err
-			}
-			return Windowsx86()
+		err = Windows(ctx)
+		if err != nil {
+			return err
 		}
+
+		return Windowsx86(ctx)
+
 	}
 
+	// On MacOS we only build the macos release
 	if runtime.GOOS == "darwin" {
 		return Darwin()
 	}
 
-	return Windows()
+	return Windows(ctx)
 }
 
 func Linux() error {
@@ -238,14 +266,40 @@ func Linux() error {
 		arch:       "amd64"}.Run()
 }
 
-func LinuxMusl() error {
+func LinuxDebug() error {
+	return Builder{
+		extra_tags:  " release yara dev ",
+		goos:        "linux",
+		debug_build: true,
+		arch:        "amd64"}.Run()
+}
+
+func LinuxSumo() error {
+	return Builder{
+		extra_tags: " release yara ",
+		goos:       "linux",
+		sumo:       true,
+		arch:       "amd64"}.Run()
+}
+
+func getMuslBuilder() Builder {
 	return Builder{
 		extra_tags:    " release yara ",
 		goos:          "linux",
 		cc:            "musl-gcc",
 		extra_name:    "-musl",
 		extra_ldflags: "-linkmode external -extldflags \"-static\"",
-		arch:          "amd64"}.Run()
+		arch:          "amd64"}
+}
+
+func LinuxMuslSumo() error {
+	builer := getMuslBuilder()
+	builer.sumo = true
+	return builer.Run()
+}
+
+func LinuxMusl() error {
+	return getMuslBuilder().Run()
 }
 
 func LinuxMuslDebug() error {
@@ -261,13 +315,21 @@ func LinuxMuslDebug() error {
 
 func LinuxMusl386() error {
 	return Builder{
-		extra_tags:    " release yara disable_gui ",
-		goos:          "linux",
-		cc:            "musl-gcc",
-		extra_name:    "-musl",
-		disable_cgo:   true,
+		extra_tags: " release yara disable_gui ",
+		goos:       "linux",
+		cc:         "musl-gcc",
+		extra_name: "-musl",
+		//disable_cgo:   true,
 		extra_ldflags: "-linkmode external -extldflags \"-static\"",
 		arch:          "386"}.Run()
+}
+
+func Linux386() error {
+	return Builder{
+		extra_tags:  " release yara disable_gui ",
+		goos:        "linux",
+		disable_cgo: true,
+		arch:        "386"}.Run()
 }
 
 // A Linux binary without the GUI
@@ -337,69 +399,131 @@ func LinuxMips() error {
 	}.Run()
 }
 
-// Builds a Development binary. This does not embed things like GUI
-// resources to allow them to be loaded from the local directory.
-func Dev() error {
-	return Builder{goos: "linux", arch: "amd64",
-		extra_flags: []string{"-race"}}.Run()
-}
-
 // Cross compile the windows binary using mingw. Note that this does
 // not run the race detector because the ubuntu distribution of mingw
 // does not include tsan.
-func Windows() error {
+func Windows(ctx context.Context) error {
+	cc, err := getToolchainCC(ctx, "windows/amd64")
+	if err != nil {
+		return err
+	}
+
 	return Builder{
 		extra_tags: " release yara ",
 		goos:       "windows",
+		cc:         cc,
+		arch:       "amd64"}.Run()
+}
+
+// An AMD64 Windows binary with all optional plugins enabled.
+func WindowsSumo(ctx context.Context) error {
+	cc, err := getToolchainCC(ctx, "windows/amd64")
+	if err != nil {
+		return err
+	}
+
+	return Builder{
+		extra_tags: " release yara ",
+		goos:       "windows",
+		sumo:       true,
+		cc:         cc,
 		arch:       "amd64"}.Run()
 }
 
 // Windows client without a gui.
-func WindowsBare() error {
+func WindowsBare(ctx context.Context) error {
+	cc, err := getToolchainCC(ctx, "windows/amd64")
+	if err != nil {
+		return err
+	}
+
 	return Builder{
 		extra_tags:  " release yara disable_gui ",
 		goos:        "windows",
 		disable_cgo: true,
+		cc:          cc,
 		arch:        "amd64"}.Run()
 }
 
-func WindowsDev() error {
+// A target that builds a regular windows binary and places it in
+// output/velociraptor.exe
+func WindowsDev(ctx context.Context) error {
+	cc, err := getToolchainCC(ctx, "windows/amd64")
+	if err != nil {
+		return err
+	}
+
 	return Builder{
 		goos:       "windows",
-		extra_tags: " release yara ",
-		filename:   "velociraptor.exe",
+		extra_tags: " release yara dev ",
+		cc:         cc,
+		filename:   "velociraptor",
 		arch:       "amd64"}.Run()
 }
 
-// Windows binary with race detection. This requires building on
-// windows (ie not cross compiling). You will need to install gcc
-// first using https://jmeubank.github.io/tdm-gcc/ as well as the Go
-// windows distribution and optionally the windows node distribution
-// (for the GUI).
-func WindowsTest() error {
+// Special target to the CI pipeline which uses the locally installed
+// c compiler to build - this does not need to download the toolchain
+// because it is already present on the CI Windows machines.
+func WindowsTest(ctx context.Context) (err error) {
+	cc, err := getToolchainCC(ctx, "windows/amd64")
+	if err != nil {
+		return err
+	}
+
 	return Builder{
 		goos:        "windows",
 		extra_tags:  " release yara ",
-		filename:    "velociraptor.exe",
+		filename:    "velociraptor",
+		cc:          cc,
 		arch:        "amd64",
 		extra_flags: []string{"-race"}}.Run()
 }
 
-func Windowsx86() error {
+// A 32 bit windows binary.
+func Windowsx86(ctx context.Context) error {
+	cc, err := getToolchainCC(ctx, "windows/386")
+	if err != nil {
+		return err
+	}
+
 	return Builder{
 		extra_tags: " release yara ",
+		cc:         cc,
 		goos:       "windows",
 		arch:       "386"}.Run()
 }
 
-func WindowsArm() error {
+// A Windows binary for Windows on Arm64 (e.g. Snapdragon)
+func WindowsArm64(ctx context.Context) error {
+	cc, err := getToolchainCC(ctx, "windows/aarch64")
+	if err != nil {
+		return err
+	}
+
 	return Builder{
-		extra_tags:  " release yara ",
-		goos:        "windows",
-		disable_cgo: true,
-		arch:        "arm64"}.Run()
+		extra_tags: " release yara ",
+		cc:         cc,
+		goos:       "windows",
+		arch:       "arm64"}.Run()
 }
 
+// A Windows binary for Windows on Arm64 (e.g. Snapdragon) includes
+// all optional plugins
+func WindowsArm64Sumo(ctx context.Context) error {
+	cc, err := getToolchainCC(ctx, "windows/aarch64")
+	if err != nil {
+		return err
+	}
+
+	return Builder{
+		extra_tags: " release yara ",
+		cc:         cc,
+		sumo:       true,
+		goos:       "windows",
+		arch:       "arm64"}.Run()
+}
+
+// Must be built on MacOS - no cross compiles
 func Darwin() error {
 	return Builder{goos: "darwin",
 		extra_tags: " release yara ",
@@ -434,15 +558,28 @@ func DarwinBase() error {
 		arch:        "amd64"}.Run()
 }
 
+// Clean all build artifacts (e.g. assets, GUI etc)
 func Clean() error {
 	for _, target := range assets {
-		err := sh.Rm(target)
+		go_target := filepath.Join(filepath.Dir(target), "ab0x.go")
+		err := sh.Rm(go_target)
 		if err != nil {
 			return err
 		}
 	}
 
 	return nil
+}
+
+// Clean downloaded cross compiler toolchains.
+func CleanToolchains() error {
+	toolchain_dir_abs, err := filepath.Abs(toolchain_dir)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Removing toolchain directory %v\n",
+		toolchain_dir_abs)
+	return sh.Rm(toolchain_dir_abs)
 }
 
 // Only build the assets without building the actual code.
@@ -500,6 +637,7 @@ func build_gui_files() error {
 
 		fd, err := os.OpenFile(keep_path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 		if err == nil {
+			fd.WriteString("\n")
 			fd.Close()
 		}
 	}
@@ -528,6 +666,11 @@ func hash() string {
 	return hash
 }
 
+func current_branch() string {
+	branch, _ := sh.Output("git", "rev-parse", "--abbrev-ref", "HEAD")
+	return branch
+}
+
 // Build the asset by linking directly to fileb0x
 func fileb0x(asset string) error {
 	return runner.Process(asset)
@@ -550,23 +693,11 @@ func ensure_assets() error {
 	return UpdateDependentTools()
 }
 
-func mingwxcompiler_exists() bool {
-	err := sh.Run(mingw_xcompiler, "--version")
-	return err == nil
-}
-
 func musl_exists() bool {
 	err := sh.Run(musl_xcompiler, "--version")
 	return err == nil
 }
 
-func mingwxcompiler32_exists() bool {
-	err := sh.Run(mingw_xcompiler_32, "--version")
-	return err == nil
-}
-
-// Temporarily manipulate the generated file until
-// https://github.com/UnnoTed/fileb0x/pull/46 goes in.
 func replace_string_in_file(filename string, old string, new string) error {
 	read, err := ioutil.ReadFile(filename)
 	if err != nil {
@@ -604,7 +735,7 @@ func UpdateDependentTools() error {
 	}
 	defer fd.Close()
 
-	data, err := ioutil.ReadAll(fd)
+	data, err := ReadAllWithLimit(fd, constants.MAX_MEMORY)
 	if err != nil {
 		return err
 	}
@@ -624,57 +755,6 @@ func UpdateDependentTools() error {
 
 	_, err = outfd.Write(data)
 	return err
-}
-
-func UpdateVersionInfo() error {
-	read, err := ioutil.ReadFile("docs/winres/winres_template.json")
-	if err != nil {
-		return err
-	}
-
-	v, err := semver.NewVersion(constants.VERSION)
-	if err != nil {
-		return err
-	}
-
-	var prerelease int64
-	prerelease_str := v.Prerelease()
-	if prerelease_str != "" {
-		if !strings.HasPrefix(prerelease_str, "rc") {
-			return errors.New("Prerelease version should start with rc")
-		}
-
-		prerelease, err = strconv.ParseInt(prerelease_str[2:], 0, 0)
-		if err != nil {
-			return errors.New("Prerelease version should start with rc followed by numbers")
-		}
-	}
-
-	version := fmt.Sprintf("%d.%d.%d.%d", v.Major(), v.Minor(),
-		v.Patch(), prerelease)
-	newContents := strings.Replace(string(read), "0.0.0.0", version, -1)
-	err = ioutil.WriteFile("docs/winres/winres.json",
-		[]byte(newContents), 0644)
-	if err != nil {
-		return err
-	}
-
-	command := []string{"make",
-		"--in", "docs/winres/winres.json", "--out", "bin/rsrc"}
-
-	err = sh.Run("go-winres", command...)
-	if err != nil {
-		err = sh.Run(mg.GoCmd(), "install", "github.com/tc-hib/go-winres@d743268d7ea168077ddd443c4240562d4f5e8c3e")
-		if err != nil {
-			return err
-		}
-
-		err = sh.Run("go-winres", command...)
-
-		return err
-	}
-
-	return nil
 }
 
 type Package struct {
@@ -705,7 +785,7 @@ func Deadcode() error {
 		return err
 	}
 
-	data, err := ioutil.ReadAll(fd)
+	data, err := ReadAllWithLimit(fd, constants.MAX_MEMORY)
 	if err != nil {
 		return err
 	}
@@ -720,7 +800,10 @@ func Deadcode() error {
 	ignore_functions := regexp.MustCompile(strings.Join(ignore.IgnoreFunctions, "|"))
 	ignore_matches := regexp.MustCompile(strings.Join(ignore.IgnoreMatches, "|"))
 
-	out, err := sh.OutCmd("deadcode")("-tags", "server_vql extras", "-json", "./bin")
+	// go install golang.org/x/tools/cmd/deadcode@latest
+	out, err := sh.OutputWith(map[string]string{
+		"GOOS": "windows",
+	}, "deadcode", "-tags", "server_vql extras", "-json", "./bin")
 	if err != nil {
 		return err
 	}
@@ -760,4 +843,161 @@ func Deadcode() error {
 	fmt.Printf("deadcode reported %v functions, %v were suppressed\n",
 		count, suppressed)
 	return nil
+}
+
+type container struct {
+	Tags []string `json:"tags"`
+}
+
+type containerMetadata struct {
+	Container container `json:"container"`
+}
+
+type containerResponse struct {
+	Id       uint64            `json:"id"`
+	Metadata containerMetadata `json:"metadata"`
+}
+
+func InString(hay []string, needle string) bool {
+	for _, x := range hay {
+		if x == needle {
+			return true
+		}
+	}
+
+	return false
+}
+
+func doesContainerExist(name string) bool {
+	fmt.Printf("checking for container with tag %v\n", name)
+
+	var res []containerResponse
+	out, err := sh.OutputWith(map[string]string{},
+		"gh", "api",
+		"/orgs/velocidex/packages/container/velociraptor-server/versions")
+	if err != nil {
+		fmt.Printf("Error: %v\n", err)
+		return false
+	}
+
+	err = json.Unmarshal([]byte(out), &res)
+	if err != nil {
+		fmt.Printf("Error: %v\n", err)
+		return false
+	}
+
+	//fmt.Printf("Res %#v\n", json.MustMarshalString(res))
+	for _, entry := range res {
+		if InString(entry.Metadata.Container.Tags, name) {
+			fmt.Printf("Found container: %v\n",
+				json.MustMarshalString(entry))
+			return true
+		}
+	}
+
+	return false
+}
+
+// Build the container
+func Container() error {
+	tag := constants.VERSION
+	fmt.Printf("Current_branch %v\n", current_branch())
+
+	// Always update the latest master branch
+	if current_branch() == "master" {
+		tag = "dev"
+
+	} else {
+
+		// For release branches only push the first image after
+		// release.
+		if doesContainerExist(tag) {
+			fmt.Printf("Container with tag %v already exists", tag)
+			return nil
+		}
+	}
+
+	builder := getMuslBuilder()
+
+	// We really want the sumo build inside the container.
+	builder.sumo = true
+
+	target := "output/" + builder.Name()
+	fmt.Printf("Getting binary from %v\n", target)
+
+	// Copy the binary to the docker directory
+	err := sh.Copy("Docker/bin/velociraptor", target)
+	if err != nil {
+		// If it is not there, build it.
+		err := LinuxMuslSumo()
+		if err != nil {
+			return err
+		}
+		err = sh.Copy("Docker/bin/velociraptor", target)
+		if err != nil {
+			return err
+		}
+	}
+
+	image := "ghcr.io/velocidex/velociraptor-server:" + tag
+
+	args := []string{"buildx", "build", "-t", image}
+	// Mark non dev builds as latest.
+	if tag != "dev" {
+		args = append(args, "-t", "latest")
+	}
+	args = append(args, "--label", fmt.Sprintf("version=%v", constants.VERSION),
+		"--label", "commit_hash="+hash(),
+		"--label", "build_time="+time.Now().Format(time.RFC3339),
+		"Docker")
+
+	// Build the docker image
+	err = sh.Run("docker", args...)
+	if err != nil {
+		return err
+	}
+
+	// Upload the image to the repository
+	return sh.Run("docker", "push", image)
+}
+
+func getToolchainCC(
+	ctx context.Context, target string) (string, error) {
+
+	err := build.UpdateVersionInfo()
+	if err != nil {
+		return "", err
+	}
+
+	toolchain_dir_abs, err := filepath.Abs(toolchain_dir)
+	if err != nil {
+		return "", err
+	}
+
+	package_cache_dir_abs, err := filepath.Abs(package_cache_dir)
+	if err != nil {
+		return "", err
+	}
+
+	debug := false
+
+	debug_str, pres := os.LookupEnv("DEBUG")
+	if pres {
+		debug_int, err := strconv.Atoi(debug_str)
+		if err == nil && debug_int > 0 {
+			debug = true
+		}
+	}
+
+	desc, err := build.InstallToolChain(ctx,
+		build.ToolChainOptions{
+			BaseDir:         toolchain_dir_abs,
+			PackageCacheDir: package_cache_dir_abs,
+			Verbose:         debug,
+		})
+	if err != nil {
+		return "", err
+	}
+
+	return desc.GCC(target)
 }

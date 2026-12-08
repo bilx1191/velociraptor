@@ -21,16 +21,17 @@ type _ToDictFunc struct{}
 
 func (self _ToDictFunc) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "to_dict",
-		Doc:     "Construct a dict from another object. If items is a query use _key and _value columns to set the dict's keys and values.",
-		ArgType: type_map.AddType(scope, &_ToDictFunctionArgs{}),
+		Name:     "to_dict",
+		Doc:      "Construct a dict from another object. If items is a query use _key and _value columns to set the dict's keys and values.",
+		ArgType:  type_map.AddType(scope, &_ToDictFunctionArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
 func (self _ToDictFunc) Call(ctx context.Context, scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("to_dict", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "to_dict", args)()
 
 	arg := &_ToDictFunctionArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -67,15 +68,16 @@ type _ItemsFunc struct{}
 
 func (self _ItemsFunc) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "items",
-		Doc:     "Iterate over dict members producing _key and _value columns",
-		ArgType: type_map.AddType(scope, &_ToDictFunctionArgs{}),
+		Name:     "items",
+		Doc:      "Iterate over dict members producing _key and _value columns",
+		ArgType:  type_map.AddType(scope, &_ToDictFunctionArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
 func (self _ItemsFunc) Call(ctx context.Context, scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
-	defer vql_subsystem.RegisterMonitor("items", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "items", args)()
 
 	arg := &_ToDictFunctionArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -88,10 +90,9 @@ func (self _ItemsFunc) Call(ctx context.Context, scope vfilter.Scope,
 
 	switch t := arg.Item.(type) {
 	case *ordereddict.Dict:
-		for _, k := range t.Keys() {
-			v, _ := t.Get(k)
+		for _, i := range t.Items() {
 			result = append(result, ordereddict.NewDict().
-				Set("_key", k).Set("_value", v))
+				Set("_key", i.Key).Set("_value", i.Value))
 		}
 	default:
 		result = append(result, ordereddict.NewDict().
@@ -107,12 +108,13 @@ func (self _DictFunc) Info(scope types.Scope, type_map *types.TypeMap) *types.Fu
 	return &types.FunctionInfo{
 		Name:         "dict",
 		Doc:          "Construct a dict from arbitrary keyword args.",
+		Metadata:     vql_subsystem.VQLMetadata().Build(),
 		FreeFormArgs: true,
 	}
 }
 
 func (self _DictFunc) Call(ctx context.Context, scope types.Scope, args *ordereddict.Dict) types.Any {
-	defer vql_subsystem.RegisterMonitor("dict", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "dict", args)()
 
 	return dict.RowToDict(ctx, scope, args)
 }
@@ -121,13 +123,14 @@ type _LazyDictFunc struct{}
 
 func (self *_LazyDictFunc) Info(scope types.Scope, type_map *types.TypeMap) *types.FunctionInfo {
 	return &types.FunctionInfo{
-		Name: "lazy_dict",
-		Doc:  "Construct a dict from arbitrary keyword args - does not materialize args so it is suitable for building args via `**` expansion.",
+		Name:     "lazy_dict",
+		Doc:      "Construct a dict from arbitrary keyword args - does not materialize args so it is suitable for building args via `**` expansion.",
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
 func (self *_LazyDictFunc) Call(ctx context.Context, scope types.Scope, args *ordereddict.Dict) types.Any {
-	defer vql_subsystem.RegisterMonitor("lazr_dict", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "lazr_dict", args)()
 
 	return args
 }

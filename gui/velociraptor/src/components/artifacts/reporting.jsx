@@ -4,7 +4,7 @@ import _ from 'lodash';
 import React from 'react';
 import PropTypes from 'prop-types';
 import {CancelToken} from 'axios';
-import parseHTML from '../core/sanitize.jsx';
+import parseHTML, { cleanupHTML } from '../core/sanitize.jsx';
 
 import api from '../core/api-service.jsx';
 import { VeloLineChart, VeloTimeChart } from './line-charts.jsx';
@@ -19,6 +19,7 @@ import { NotebookLineChart, NotebookTimeChart,
 import VeloValueRenderer from '../utils/value.jsx';
 import { JSONparse } from '../utils/json_parse.jsx';
 import VeloSigmaEditor from './sigma-editor.jsx';
+import VeloButton from '../widgets/button.jsx';
 
 // Renders a report in the DOM.
 const parse_param = domNode=>JSONparse(decodeURIComponent(
@@ -131,26 +132,21 @@ export default class VeloReportViewer extends React.Component {
         });
     }
 
-    cleanupHTML = (html) => {
-        // React expect no whitespace between table elements
-        html = html.replace(/>\s*<thead/g, "><thead");
-        html = html.replace(/>\s*<tbody/g, "><tbody");
-        html = html.replace(/>\s*<tr/g, "><tr");
-        html = html.replace(/>\s*<th/g, "><th");
-        html = html.replace(/>\s*<td/g, "><td");
-
-        html = html.replace(/>\s*<\/thead/g, "></thead");
-        html = html.replace(/>\s*<\/tbody/g, "></tbody");
-        html = html.replace(/>\s*<\/tr/g, "></tr");
-        html = html.replace(/>\s*<\/th/g, "></th");
-        html = html.replace(/>\s*<\/td/g, "></td");
-
-        return html;
-    }
-
     render() {
-        let template = parseHTML(this.cleanupHTML(this.state.template), {
+        let template = parseHTML(cleanupHTML(this.state.template), {
             replace: (domNode) => {
+                if (domNode.name === "velo-button") {
+                    let href = domNode.attribs.href;
+                    if(href) {
+                        return <VeloButton
+                                 href={href}
+                                 text={domNode.attribs.text}
+                                 icon={domNode.attribs.icon}
+                               />;
+                    }
+                    return domNode;
+                }
+
                 if (domNode.name === "velo-csv-viewer") {
                     try {
                         return (

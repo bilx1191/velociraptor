@@ -6,9 +6,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/Velocidex/yaml/v2"
 	"github.com/charmbracelet/huh"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/utils/yaml"
 )
 
 var (
@@ -96,8 +96,6 @@ velociraptor --config server.config.yaml config client > client.config.yaml
 		}
 		return fd.Close()
 	}
-
-	return nil
 }
 
 func showError(title, message string, err error) bool {

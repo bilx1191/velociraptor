@@ -16,6 +16,7 @@ import (
 
 	"github.com/Velocidex/ordereddict"
 	"github.com/prometheus/client_golang/prometheus"
+	"www.velocidex.com/golang/velociraptor/acls"
 	"www.velocidex.com/golang/velociraptor/actions"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/logging"
@@ -30,7 +31,13 @@ func (self *TraceFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("trace", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "trace", args)()
+
+	err := vql_subsystem.CheckAccess(scope, acls.ORG_ADMIN)
+	if err != nil {
+		scope.Log("trace: %v", err)
+		return &vfilter.Null{}
+	}
 
 	buf := new(bytes.Buffer)
 	lf := []byte("\n")
@@ -38,12 +45,23 @@ func (self *TraceFunction) Call(ctx context.Context,
 
 	// Cap the size of these dumps because the important info is near
 	// the top.
-	storeFile(zipfile, "allocs", 200000)
-	storeFile(zipfile, "goroutine", 200000)
+	err = storeFile(zipfile, "allocs", 200000)
+	if err != nil {
+		scope.Log("trace: %v", err)
+	}
+
+	err = storeFile(zipfile, "goroutine", 200000)
+	if err != nil {
+		scope.Log("trace: %v", err)
+	}
+
 	fd, err := zipfile.Create("logs.txt")
 	if err == nil {
 		for _, line := range logging.GetMemoryLogs() {
-			fd.Write([]byte(line))
+			_, err = fd.Write([]byte(line))
+			if err != nil {
+				scope.Log("trace: %v", err)
+			}
 		}
 	}
 
@@ -56,8 +74,8 @@ func (self *TraceFunction) Call(ctx context.Context,
 				continue
 			}
 
-			fd.Write(serialized)
-			fd.Write(lf)
+			_, _ = fd.Write(serialized)
+			_, _ = fd.Write(lf)
 		}
 	}
 
@@ -72,8 +90,8 @@ func (self *TraceFunction) Call(ctx context.Context,
 				if err != nil {
 					continue
 				}
-				fd.Write(serialized)
-				fd.Write(lf)
+				_, _ = fd.Write(serialized)
+				_, _ = fd.Write(lf)
 			}
 		}
 	}
@@ -211,9 +229,10 @@ func storeFile(zipfile *zip.Writer, name string, max_len int) error {
 
 func (self TraceFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "trace",
-		Doc:     "Upload a trace file.",
-		Version: 1,
+		Name:     "trace",
+		Doc:      "Upload a trace file.",
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.ORG_ADMIN).Build(),
+		Version:  1,
 	}
 }
 

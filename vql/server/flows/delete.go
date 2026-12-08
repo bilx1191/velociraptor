@@ -6,7 +6,6 @@ import (
 	"github.com/Velocidex/ordereddict"
 	"www.velocidex.com/golang/velociraptor/acls"
 	"www.velocidex.com/golang/velociraptor/services"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -29,7 +28,7 @@ func (self DeleteFlowPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("delete_flow", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "delete_flow", args)()
 
 		err := vql_subsystem.CheckAccess(scope, acls.DELETE_RESULTS)
 		if err != nil {
@@ -87,10 +86,13 @@ func (self DeleteFlowPlugin) Call(
 
 func (self DeleteFlowPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:     "delete_flow",
-		Doc:      "Delete all the files that make up a flow.",
-		ArgType:  type_map.AddType(scope, &DeleteFlowPluginArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.DELETE_RESULTS).Build(),
+		Name:    "delete_flow",
+		Doc:     "Delete all the files that make up a flow.",
+		ArgType: type_map.AddType(scope, &DeleteFlowPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			ExecutionContext(vql_subsystem.MasterExecutionContext).
+			Permissions(acls.DELETE_RESULTS).Build(),
+		Version: 2,
 	}
 }
 

@@ -1,8 +1,6 @@
 package api
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,25 +11,37 @@ import (
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	api_utils "www.velocidex.com/golang/velociraptor/api/utils"
 	artifacts_proto "www.velocidex.com/golang/velociraptor/artifacts/proto"
+	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/file_store"
+	"www.velocidex.com/golang/velociraptor/grpc_client"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/paths"
 	"www.velocidex.com/golang/velociraptor/services"
+	"www.velocidex.com/golang/velociraptor/utils"
 )
 
-func toolUploadHandler() http.Handler {
+var (
+	ToolError = utils.Wrap(utils.PermissionDenied,
+		"User is not allowed to upload tools.")
+)
+
+func toolUploadHandler(
+	config_obj *config_proto.Config,
+	api_client_factory grpc_client.APIClientFactory,
+) http.Handler {
 	return api_utils.HandlerFunc(nil,
 		func(w http.ResponseWriter, r *http.Request) {
 			org_id := authenticators.GetOrgIdFromRequest(r)
 			org_manager, err := services.GetOrgManager()
 			if err != nil {
-				returnError(w, http.StatusUnauthorized, err.Error())
+				returnError(config_obj, w, http.StatusUnauthorized, err)
 				return
 			}
 
 			org_config_obj, err := org_manager.GetOrgConfig(org_id)
 			if err != nil {
-				returnError(w, http.StatusUnauthorized, err.Error())
+				returnError(org_config_obj, w, http.StatusUnauthorized, err)
 				return
 			}
 
@@ -40,8 +50,7 @@ func toolUploadHandler() http.Handler {
 			permissions := acls.ARTIFACT_WRITER
 			perm, err := services.CheckAccess(org_config_obj, userinfo.Name, permissions)
 			if !perm || err != nil {
-				returnError(w, http.StatusUnauthorized,
-					"User is not allowed to upload tools.")
+				returnError(config_obj, w, http.StatusUnauthorized, ToolError)
 				return
 			}
 
@@ -49,21 +58,27 @@ func toolUploadHandler() http.Handler {
 			// upload of 10 MB files.
 			err = r.ParseMultipartForm(10 << 25)
 			if err != nil {
-				returnError(w, http.StatusBadRequest, "Unsupported params")
+				returnError(org_config_obj, w, http.StatusBadRequest, utils.InvalidArgError)
 				return
 			}
-			defer r.MultipartForm.RemoveAll()
+			defer func() {
+				err := r.MultipartForm.RemoveAll()
+				if err != nil {
+					logger := logging.GetLogger(org_config_obj, &logging.FrontendComponent)
+					logger.Error("toolUploadHandler MultipartForm.RemoveAll: %v", err)
+				}
+			}()
 
 			tool := &artifacts_proto.Tool{}
 			params, pres := r.Form["_params_"]
 			if !pres || len(params) != 1 {
-				returnError(w, http.StatusBadRequest, "Unsupported params")
+				returnError(org_config_obj, w, http.StatusBadRequest, utils.InvalidArgError)
 				return
 			}
 
 			err = json.Unmarshal([]byte(params[0]), tool)
 			if err != nil {
-				returnError(w, http.StatusBadRequest, "Unsupported params")
+				returnError(org_config_obj, w, http.StatusBadRequest, utils.InvalidArgError)
 				return
 			}
 
@@ -72,7 +87,7 @@ func toolUploadHandler() http.Handler {
 			// the Header and the size of the file
 			file, handler, err := r.FormFile("file")
 			if err != nil {
-				returnError(w, 403, fmt.Sprintf("Unsupported params: %v", err))
+				returnError(org_config_obj, w, 403, utils.InvalidArgError)
 				return
 			}
 			defer file.Close()
@@ -80,42 +95,9 @@ func toolUploadHandler() http.Handler {
 			tool.Filename = path.Base(handler.Filename)
 			tool.ServeLocally = true
 
-			path_manager := paths.NewInventoryPathManager(org_config_obj, tool)
-			pathspec, file_store_factory, err := path_manager.Path()
-			if err != nil {
-				returnError(w, 404, err.Error())
-			}
-
-			writer, err := file_store_factory.WriteFile(pathspec)
-			if err != nil {
-				returnError(w, http.StatusInternalServerError,
-					fmt.Sprintf("Error: %v", err))
-				return
-			}
-			defer writer.Close()
-
-			err = writer.Truncate()
-			if err != nil {
-				returnError(w, http.StatusInternalServerError,
-					fmt.Sprintf("Error: %v", err))
-				return
-			}
-
-			sha_sum := sha256.New()
-
-			_, err = io.Copy(writer, io.TeeReader(file, sha_sum))
-			if err != nil {
-				returnError(w, http.StatusInternalServerError,
-					fmt.Sprintf("Error: %v", err))
-				return
-			}
-
-			tool.Hash = hex.EncodeToString(sha_sum.Sum(nil))
-
 			inventory, err := services.GetInventory(org_config_obj)
 			if err != nil {
-				returnError(w, http.StatusInternalServerError,
-					fmt.Sprintf("Error: %v", err))
+				returnError(config_obj, w, http.StatusInternalServerError, err)
 				return
 			}
 
@@ -125,17 +107,29 @@ func toolUploadHandler() http.Handler {
 					AdminOverride: true,
 				})
 			if err != nil {
-				returnError(w, http.StatusInternalServerError,
-					fmt.Sprintf("Error: %v", err))
+				returnError(org_config_obj, w, http.StatusInternalServerError, err)
 				return
 			}
+
+			writer, err := inventory.WriteTool(ctx, org_config_obj,
+				tool.Name, tool.Version)
+			if err != nil {
+				returnError(config_obj, w, http.StatusInternalServerError, err)
+				return
+			}
+
+			_, err = utils.Copy(ctx, writer, file)
+			if err != nil {
+				returnError(org_config_obj, w, http.StatusInternalServerError, err)
+				return
+			}
+			writer.Close()
 
 			// Now materialize the tool
 			tool, err = inventory.GetToolInfo(
 				r.Context(), org_config_obj, tool.Name, tool.Version)
 			if err != nil {
-				returnError(w, http.StatusInternalServerError,
-					fmt.Sprintf("Error: %v", err))
+				returnError(org_config_obj, w, http.StatusInternalServerError, err)
 				return
 			}
 
@@ -148,19 +142,27 @@ func toolUploadHandler() http.Handler {
 		})
 }
 
-func formUploadHandler() http.Handler {
+// This is used to upload a file from the GUI:
+//  1. From the upload parameter type, the URL will be sent to the
+//     client.
+//  2. Uploading the artifact pack when inserting into the GUI before
+//     merging it.
+func formUploadHandler(
+	config_obj *config_proto.Config,
+	api_client_factory grpc_client.APIClientFactory,
+) http.Handler {
 	return api_utils.HandlerFunc(nil,
 		func(w http.ResponseWriter, r *http.Request) {
 			org_id := authenticators.GetOrgIdFromRequest(r)
 			org_manager, err := services.GetOrgManager()
 			if err != nil {
-				returnError(w, http.StatusUnauthorized, err.Error())
+				returnError(config_obj, w, http.StatusUnauthorized, err)
 				return
 			}
 
 			org_config_obj, err := org_manager.GetOrgConfig(org_id)
 			if err != nil {
-				returnError(w, http.StatusUnauthorized, err.Error())
+				returnError(org_config_obj, w, http.StatusUnauthorized, err)
 				return
 			}
 
@@ -169,8 +171,7 @@ func formUploadHandler() http.Handler {
 			permissions := acls.COLLECT_CLIENT
 			perm, err := services.CheckAccess(org_config_obj, userinfo.Name, permissions)
 			if !perm || err != nil {
-				returnError(w, http.StatusUnauthorized,
-					"User is not allowed to upload files for forms.")
+				returnError(org_config_obj, w, http.StatusUnauthorized, ToolError)
 				return
 			}
 
@@ -178,21 +179,27 @@ func formUploadHandler() http.Handler {
 			// upload of 10 MB files.
 			err = r.ParseMultipartForm(10 << 20)
 			if err != nil {
-				returnError(w, http.StatusBadRequest, "Unsupported params")
+				returnError(org_config_obj, w, http.StatusBadRequest, utils.InvalidArgError)
 				return
 			}
-			defer r.MultipartForm.RemoveAll()
+			defer func() {
+				err := r.MultipartForm.RemoveAll()
+				if err != nil {
+					logger := logging.GetLogger(org_config_obj, &logging.GUIComponent)
+					logger.Error("formUploadHandler MultipartForm.RemoveAll: %v", err)
+				}
+			}()
 
 			form_desc := &api_proto.FormUploadMetadata{}
 			params, pres := r.Form["_params_"]
 			if !pres || len(params) != 1 {
-				returnError(w, http.StatusBadRequest, "Unsupported params")
+				returnError(org_config_obj, w, http.StatusBadRequest, utils.InvalidArgError)
 				return
 			}
 
 			err = json.Unmarshal([]byte(params[0]), form_desc)
 			if err != nil {
-				returnError(w, http.StatusBadRequest, "Unsupported params")
+				returnError(org_config_obj, w, http.StatusBadRequest, utils.InvalidArgError)
 				return
 			}
 
@@ -201,7 +208,8 @@ func formUploadHandler() http.Handler {
 			// the Header and the size of the file
 			file, handler, err := r.FormFile("file")
 			if err != nil {
-				returnError(w, 403, fmt.Sprintf("Unsupported params: %v", err))
+				returnError(org_config_obj, w, 403,
+					fmt.Errorf("%w: %v", utils.InvalidArgError, err))
 				return
 			}
 			defer file.Close()
@@ -211,33 +219,32 @@ func formUploadHandler() http.Handler {
 			path_manager := paths.NewFormUploadPathManager(
 				org_config_obj, form_desc.Filename)
 
-			pathspec, file_store_factory, err := path_manager.Path()
-			if err != nil {
-				returnError(w, 403, fmt.Sprintf("Error: %v", err))
-				return
-			}
+			pathspec := path_manager.Path()
 
+			form_desc.VfsPath = pathspec.Components()
+
+			// This is the URL as needed by the client to reach this
+			// file. The GUI will embed this in the artifact params
+			// for the client to fetch.
 			form_desc.Url = path_manager.URL()
 
+			file_store_factory := file_store.GetFileStore(org_config_obj)
 			writer, err := file_store_factory.WriteFile(pathspec)
 			if err != nil {
-				returnError(w, http.StatusInternalServerError,
-					fmt.Sprintf("Error: %v", err))
+				returnError(org_config_obj, w, http.StatusInternalServerError, err)
 				return
 			}
 			defer writer.Close()
 
 			err = writer.Truncate()
 			if err != nil {
-				returnError(w, http.StatusInternalServerError,
-					fmt.Sprintf("Error: %v", err))
+				returnError(org_config_obj, w, http.StatusInternalServerError, err)
 				return
 			}
 
 			_, err = io.Copy(writer, file)
 			if err != nil {
-				returnError(w, http.StatusInternalServerError,
-					fmt.Sprintf("Error: %v", err))
+				returnError(org_config_obj, w, http.StatusInternalServerError, err)
 				return
 			}
 

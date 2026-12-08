@@ -1,3 +1,4 @@
+//go:build linux
 // +build linux
 
 package networking
@@ -13,10 +14,11 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/Velocidex/ordereddict"
 	"www.velocidex.com/golang/velociraptor/acls"
-	"www.velocidex.com/golang/velociraptor/vql"
+	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	vfilter "www.velocidex.com/golang/vfilter"
 )
@@ -24,8 +26,8 @@ import (
 // constants from netinet/tcp.h, renamed to match Windows
 // implementation
 var socketStates = map[uint16]string{
-	1:  "ESTAB",    // ESTABLISHED
-	2:  "SENT",     // SYN_SENT
+	1:  "ESTAB", // ESTABLISHED
+	2:  "SYN_SENT",
 	3:  "SYN_RCVD", // SYN_RECV
 	4:  "FIN_WAIT1",
 	5:  "FIN_WAIT2",
@@ -64,6 +66,10 @@ func (self *ConnectionStat) TypeString() string {
 	default:
 		return fmt.Sprintf("%d", self.Type)
 	}
+}
+
+func (self *ConnectionStat) Timestamp() time.Time {
+	return self.timestamp
 }
 
 // parse addressses
@@ -156,7 +162,7 @@ func readProcNet(which string, si socketInfo) ([]*ConnectionStat, error) {
 		addrType = c[1]
 	}
 
-	f, err := os.Open("/proc/net/" + which)
+	f, err := os.Open("/proc/net/" + utils.SanitizeString(which))
 	if err != nil {
 		return nil, err
 	}
@@ -211,32 +217,39 @@ func readProcNet(which string, si socketInfo) ([]*ConnectionStat, error) {
 	return rv, nil
 }
 
-func runNetstat(ctx context.Context, scope vfilter.Scope, args *ordereddict.Dict) []vfilter.Row {
-	var result []vfilter.Row
-	si, err := gatherSocketInfo()
-	scope.Log("netstat: gathered %d sockinfo entries, err=%v", len(si), err)
-	for _, which := range [...]string{"tcp", "tcp6", "udp", "udp6"} {
-		if cs, err := readProcNet(which, si); err != nil {
-			scope.Log("netstat: parse %s: %s", which, err)
-			continue
-		} else {
+func (self _NetstatPlugin) Call(ctx context.Context,
+	scope vfilter.Scope,
+	args *ordereddict.Dict) <-chan vfilter.Row {
+	output_chan := make(chan vfilter.Row)
+
+	go func() {
+		defer close(output_chan)
+		defer vql_subsystem.RegisterMonitor(ctx, "netstat", args)()
+
+		err := vql_subsystem.CheckAccess(scope, acls.MACHINE_STATE)
+		if err != nil {
+			scope.Log("ERROR:netstat: %v", err)
+			return
+		}
+
+		si, err := gatherSocketInfo()
+		scope.Log("netstat: gathered %d sockinfo entries, err=%v", len(si), err)
+		for _, which := range []string{"tcp", "tcp6", "udp", "udp6"} {
+			cs, err := readProcNet(which, si)
+			if err != nil {
+				scope.Log("netstat: parse %s: %s", which, err)
+				continue
+			}
+
 			for _, item := range cs {
-				result = append(result, item)
+				select {
+				case <-ctx.Done():
+					return
+				case output_chan <- item:
+				}
 			}
 		}
-	}
+	}()
 
-	return result
-}
-
-var _Netstat = vfilter.GenericListPlugin{
-	PluginName: "netstat",
-	Doc:        "Collect network information.",
-	Function:   runNetstat,
-	ArgType:    &NetstatArgs{},
-	Metadata:   vql.VQLMetadata().Permissions(acls.MACHINE_STATE).Build(),
-}
-
-func init() {
-	vql_subsystem.RegisterPlugin(&_Netstat)
+	return output_chan
 }

@@ -19,16 +19,18 @@ type EvalFunction struct{}
 
 func (self EvalFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "eval",
-		Doc:     "Evaluate a vql lambda function on the current scope.",
-		ArgType: type_map.AddType(scope, EvalFunctionArg{}),
+		Name:     "eval",
+		Doc:      "Evaluate a vql lambda function on the current scope.",
+		ArgType:  type_map.AddType(scope, EvalFunctionArg{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		Version:  2,
 	}
 }
 
 func (self EvalFunction) Call(ctx context.Context, scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("eval", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "eval", args)()
 
 	arg := &EvalFunctionArg{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)

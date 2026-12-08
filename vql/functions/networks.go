@@ -39,7 +39,7 @@ func (self *IpFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("ip", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "ip", args)()
 
 	arg := &IpArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -77,9 +77,11 @@ func (self *IpFunction) Call(ctx context.Context,
 
 func (self IpFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "ip",
-		Doc:     "Format an IP address.",
-		ArgType: type_map.AddType(scope, &IpArgs{}),
+		Name:     "ip",
+		Doc:      "Format an IP address.",
+		ArgType:  type_map.AddType(scope, &IpArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		Version:  2,
 	}
 }
 

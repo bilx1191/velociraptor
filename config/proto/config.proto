@@ -120,8 +120,6 @@ message DarwinInstallerConfig {
 }
 
 message RingBufferConfig {
-    string filename = 3 [deprecated = true];
-
     uint64 memory_size = 1 [(sem_type) = {
        description: "How many bytes to store in the ring buffer in memory."
     }];
@@ -307,6 +305,14 @@ message ClientConfig {
             description: "This mapping provides fallback addresses for network targets so that a connection may still be established."
         }];
 
+    // If greater than 0 we install a local DNS cache. This is usually
+    // not needed as most operating systems already have local DNS
+    // caching resolvers. This DNS cache will be refreshed
+    // periodically from upstream. Note that the ttl of the record is
+    // currently ignored and we refresh according to this setting.
+    // This setting takes effect both on the client and on the server.
+    uint64 dns_cache_refresh_min = 54;
+
     // If set we disable client checkpoints and so we can not report
     // to the server when the client crashes while collecting an
     // artifact.
@@ -347,6 +353,31 @@ message ClientConfig {
     // system has less than 2 cores. This allows to increase the
     // threadhold. Set to a large number to disable.
     uint64 low_resource_cpu_count = 53;
+
+
+    // Client specific logging configuration - this can be different
+    // from the server configuration. Usually the client does not log
+    // anything but you can enable this for debugging.
+    LoggingConfig Logging = 55;
+}
+
+message OrgRedirection {
+    // The OrgId to be redirected - this should be unique on the
+    // server.
+    string org_id = 1;
+    string org_name = 2;
+
+    // The org id that will be mapped on the remote server.
+    string redirected_org_id = 6;
+
+    // A path to an API config file created by the remote server. The
+    // API user should have the impersonate permission so it can relay
+    // API calls on behalf of the user logged into the current system.
+    string api_config_file = 3;
+
+    // The server will parse the above api_config_file at startup and
+    // fill in the details here.
+    ApiClientConfig api_config = 4;
 }
 
 message APIConfig {
@@ -445,6 +476,7 @@ message GUILink {
 
 message OIDCACL {
     repeated string roles = 1;
+    repeated string permissions = 2;
 }
 
 // Allow flexible claims in OIDC response - only set if you need to.
@@ -467,6 +499,18 @@ message OIDCClaims {
     //      roles:
     //        - reader
     map<string, OIDCACL> role_map = 3;
+
+    // Velociraptor usually requires the email_verified claim before
+    // we can trust the email claim and use it as the
+    // username. However, some IDP (e.g. Azure) do not set this. If
+    // you want to ignore this requirement, set the below to true.
+    bool allow_unverified_email = 4;
+
+    // When this is set, the OIDC roles override (clear) existing
+    // velociraptor roles. The default behavior is to ensure the
+    // user's ACL contains at least the OIDC roles. This is needed if
+    // you want to be able to **remove** access from the IDP.
+    bool override_acls = 5;
 }
 
 message Authenticator {
@@ -493,6 +537,18 @@ message Authenticator {
 
     // When this is set we emit detailed logging.
     bool oidc_debug = 26;
+
+    // In many IdP the email address can be changed and is not
+    // verified. By default Velociraptor OIDC authenticator pins the
+    // email address to the immutable sub GUID reported by the OIDC
+    // server. This stops email addresss hijacking in some situation
+    // but prevents the same email from being used by different IdP
+    // servers. Set this parameter to disable this pinning and allow
+    // the same email address on different OIDC sub IDs. Be careful
+    // that users are not able to set any email address for their
+    // account in the IdP as this allows them to take over other
+    // user's accounts.
+    bool disable_email_to_sub_pin = 28;
 
 
     // Azure requires a tenancy as well.
@@ -601,6 +657,12 @@ message GUIConfig {
 
     repeated InitialOrgRecord initial_orgs = 22;
 
+    // Orgs can be redirected by the GUI. When the user selects this org,
+    // the server will re-route requests to the remote endpoint and
+    // incorporate them into the GUI. This allows distributed, isolated
+    // servers to be treated as part of the same deployment.
+    repeated OrgRedirection redirected_orgs = 26;
+
     // The authenticator to use - can not be null.
     Authenticator authenticator = 19;
 
@@ -614,17 +676,6 @@ message GUIConfig {
     // token. Use this only when serving the JS from a different
     // domain than the API server.
     repeated string trusted_origins = 25;
-
-    // SAML info deprecated - will be moved to a saml authenticator.
-    string saml_certificate = 12;
-    string saml_private_key = 13;
-    string saml_idp_metadata_url = 14;
-    string saml_root_url = 15;
-    string saml_user_attribute = 16;
-
-    // DEPRECATED: Will be moved to a Google authenticator
-    string google_oauth_client_id = 5;
-    string google_oauth_client_secret = 6;
 }
 
 message GUIUser {
@@ -647,8 +698,6 @@ message ReverseProxyConfig {
 
 
 message DynDNSConfig {
-    string hostname = 1 [deprecated=true];
-
     // Type of DynDNS server. Currently supported:
     // * empty string or dyndns
     // * cloudflare
@@ -758,6 +807,15 @@ message FrontendResourceControl {
     uint64 client_info_sync_time = 29;
     uint64 client_info_write_time = 30;
 
+    // Old versions of Velociraptor would write client records
+    // separately. This is no longer used as the records are combined
+    // into larger index files. However, it may still be worth writing
+    // the legacy records because it allows Velociraptor to rebuild
+    // the index if needed. This may prove to add too much to the load
+    // so we can turn it off.
+    bool client_info_skip_writing_legacy_records = 34;
+
+
     // The journal files are used to queue messages between event
     // generators and event consumers when the consumer is unable to
     // drain these quickly enough. The setting specifies the maximum
@@ -777,12 +835,18 @@ message FrontendResourceControl {
     // Disables file buffering for event queues. This may result in
     // poor performance under load.
     bool disable_file_buffering = 33;
+
+    // Various housekeeping tasks operate with lower priority on the
+    // server. This rate throttles these to a reasonable rate. Default
+    // is 100 per second. Set to -1 to disable.
+    int64 housekeep_op_rate = 35;
+
+    // How many housekeeping threads are allowed (default 4)
+    int64 housekeep_concurrency = 36;
 }
 
 
 message FrontendConfig {
-    string public_path = 8 [deprecated=true];
-
     // Publicly accessible hostname for this frontend.
     string hostname = 19;
 
@@ -952,6 +1016,17 @@ message DatastoreConfig {
     string location = 2;
     string filestore_directory = 3;
 
+    // The compression mode for collections.
+
+    // Allowed settings:
+    // - none: No compression - disable compression in client
+    //   transmission. Note that for older clients (prior to 0.75),
+    //   compression is not supported anyway, but this setting will
+    //   disable compression on new clients as well.
+    // - zlib: Zlib compression enabled on collections. This is the
+    //   default setting when communicating with newer clients.
+    string compression = 19;
+
     // Used by the default FileBaseDataStore
 
     // Set to the min required disk space. When we fall below this
@@ -967,6 +1042,15 @@ message DatastoreConfig {
     // should not happen normally but may happen if the deployment has
     // been very active or due to a bug!
     uint64 max_dir_size = 13;
+
+    // The maximum size of stored objects in the datastore. The
+    // Datastore is assumed to contain smallish objects which are read
+    // and written atomically. This setting places a limit on the size
+    // of these objects to mainain efficiency and speed. If you hit
+    // this limit it means that you need to rethink your approach. See
+    // https://docs.velociraptor.app/knowledge_base/tips/grpc_errors/
+    // The default size is 4Mb.
+    uint64 max_object_size = 20;
 
     // How long to expire the memcache (default 10 min)
     uint64 memcache_expiration_sec = 4;
@@ -1150,6 +1234,7 @@ message Defaults {
 
     // How often to refresh the hunt index (default 600 sec)
     int64 hunt_dispatcher_refresh_sec = 43;
+    uint64 hunt_dispatcher_refresh_rate = 60;
 
     // By default new cells only list 50 rows if there is no custom
     // cell template. This is to make refreshing the cell
@@ -1208,20 +1293,6 @@ message Defaults {
     // is a lot slower. Default 30000
     uint64 max_in_memory_group_by = 9;
 
-    // If these are set we enforce VQL to only have the specified
-    // allowed VQL plugins and functions. This is a way to harden the
-    // server by removing potentially sensitive functionality to allow
-    // only approved VQL plugins to run.
-    repeated string allowed_plugins = 10;
-    repeated string allowed_functions = 11;
-    repeated string allowed_accessors = 12;
-
-    // Alternatively, it might be easier to deny specific plugins and
-    // functions.
-    repeated string denied_plugins = 54;
-    repeated string denied_functions = 55;
-    repeated string denied_accessors = 58;
-
     // How long to cache ACL policies (default 60 sec)
     uint64 acl_lru_timeout_sec = 13;
 
@@ -1248,25 +1319,6 @@ message Defaults {
     uint64 max_logs = 56;
     uint64 max_row_buffer_size = 31;
     uint64 max_batch_wait = 35;
-
-    // When the server is in lockdown mode the following permissions
-    // will be denied (Even for administrators).
-    // The default list is:
-    // - ARTIFACT_WRITER
-    // - SERVER_ARTIFACT_WRITER
-    // - EXECVE
-    // - SERVER_ADMIN
-    // - FILESYSTEM_WRITE
-    // - FILESYSTEM_READ
-    // - MACHINE_STATE
-    repeated string lockdown_denied_permissions = 32;
-
-    // Default expiry of certificate issuances (default 365 days)
-    int64 certificate_validity_days = 33;
-
-    // Normally the inventory service attempts to download tools in
-    // its own but if this is set, we prevent any external access.
-    bool disable_inventory_service_external_access = 34;
 
     // Controls how exports work (creating hunt or colletion exports
     // to a zip file).
@@ -1324,11 +1376,24 @@ message Defaults {
     // in some large deployments.
     bool disable_active_inflight_checks = 52;
 
+    int64 inflight_check_time = 59;
+
     // Normally internal event artifacts are not written to disk but
     // passed internally. For debugging it is useful to have a written
     // record though. Enabling this will also write them to disk.
     bool write_internal_events = 53;
 
+    // DEPRECATED: The below are deprecated and will be moved by the
+    // upgrade code.
+    repeated string allowed_plugins = 10;
+    repeated string allowed_functions = 11;
+    repeated string allowed_accessors = 12;
+    repeated string denied_plugins = 54;
+    repeated string denied_functions = 55;
+    repeated string denied_accessors = 58;
+    repeated string lockdown_denied_permissions = 32;
+    int64 certificate_validity_days = 33;
+    bool disable_inventory_service_external_access = 34;
 }
 
 // Configures crypto preferences
@@ -1421,9 +1486,107 @@ message RemappingConfig {
     repeated string disabled_plugins = 9;
 }
 
-message Config {
-    string autocert_domain = 21 [deprecated=true];
+// Various security related configuration options for the server.
+message Security {
+    // A list of path prefixes allowed for the 'file' accessor. If
+    // this is empty the file accessor will work on all
+    // directories. If you want to disable access to the server's
+    // filesystem you can set this to a non existent directory,
+    // e.g. /nonexistent/ .
+    repeated string allowed_file_accessor_prefix = 1;
 
+    // Deny takes precedent over allow.
+    repeated string denied_file_accessor_prefix = 59;
+
+    // A list of prefixes allowed for the fs accessor. All other
+    // prefixes will be rejected. The default is:
+    // - artifact_definitions
+    // - clients
+    // - downloads
+    // - notebooks
+    // - public
+    // - temp
+    // - server_artifacts
+    // - server_artifacts_logs
+    //
+    // to allow all access set this to "/"
+    repeated string allowed_fs_accessor_prefix = 2;
+    repeated string denied_fs_accessor_prefix = 60;
+
+    // If these are set we enforce VQL to only have the specified
+    // allowed VQL plugins and functions. This is a way to harden the
+    // server by removing potentially sensitive functionality to allow
+    // only approved VQL plugins to run.
+    repeated string allowed_plugins = 10;
+    repeated string allowed_functions = 11;
+    repeated string allowed_accessors = 12;
+
+    // Alternatively, it might be easier to deny specific plugins and
+    // functions.
+    repeated string denied_plugins = 54;
+    repeated string denied_functions = 55;
+    repeated string denied_accessors = 58;
+
+    // When the server is in lockdown mode the following permissions
+    // will be denied (Even for administrators).
+    // The default list is:
+    // - ARTIFACT_WRITER
+    // - SERVER_ARTIFACT_WRITER
+    // - EXECVE
+    // - SERVER_ADMIN
+    // - FILESYSTEM_WRITE
+    // - FILESYSTEM_READ
+    // - MACHINE_STATE
+    // - NETWORK
+    repeated string lockdown_denied_permissions = 32;
+
+    // Default expiry of certificate issuances (default 365 days)
+    int64 certificate_validity_days = 33;
+
+    // Normally the inventory service attempts to download tools in
+    // its own but if this is set, we prevent any external access.
+    bool disable_inventory_service_external_access = 34;
+
+    // The Data Encryptions Key to use for protecting the secrets in
+    // storage. This can take a number of forms:
+
+    // 1. If it starts with env:// the secret will be taken from an
+    //    Environment variable.
+    // 2. If empty the secret is taken from obfuscation_nonce (which
+    //    by default is the hash of the private key).
+    //
+    // In future further methods may be implemented (e.g. EKMS).
+    string secrets_dek = 3;
+
+    // This controls VQL plugins that may accept secrets as well full
+    // parameters. If this flag is set, those plugins will refuse to
+    // accept direct parameters, instead only accepting a secret
+    // name. This allows the admin to control exactly how these
+    // plugins work without disabling them completely.
+    bool vql_must_use_secrets = 5;
+
+    // Prevent VQL from having access to these environment
+    // variables. Environment Vars sometimes may contain secrets and
+    // confidential information.
+    repeated string shadowed_env_vars = 4;
+
+
+    // Clients can include labels baked into their configuration file
+    // (See `Client.labels` ).  The below regex controls which labels
+    // are accepted. By default a regex is not specified, meaning that
+    // clients may not label themselves.
+    string client_self_labels_regex = 62;
+
+    // Recent versions of Velociraptor pin API client certificates by
+    // recording their fingerprint in the user record. This allows
+    // those certificates to be easily rotated - Velociraptor will
+    // reject older certificates if the certificate was reissued. This
+    // setting disables this pinning - not recommended to set!
+    bool disable_api_certificate_pinning = 63;
+}
+
+
+message Config {
     Version version = 8 [(sem_type) = {
             description: "Version information."
         }];
@@ -1456,6 +1619,7 @@ message Config {
     // Deprecated - Mail plugin setting are now provided by args.
     MailConfig Mail = 11;
 
+    // Server specific logging configuration
     LoggingConfig Logging = 23;
 
     // Minion specific overrides
@@ -1488,7 +1652,8 @@ message Config {
             description: "Type of server (linux, windows, darwin)"
         }];
 
-    // If set we obfuscate VQL to the clients using this key.
+    // If set we obfuscate VQL to the clients using this key. If not
+    // set this is set to the hash of the Frontend.PrivateKey.
     string obfuscation_nonce = 32;
 
     // Various defaults can be changed here (usually not needed).
@@ -1499,7 +1664,7 @@ message Config {
     // from the operating system used on the device. DEPRECATED!
     string analysis_target = 34;
 
-    // The list of data sources which Velociraptor should map instead of the
+
     // host's own file system.
     repeated RemappingConfig remappings = 35;
 
@@ -1509,12 +1674,18 @@ message Config {
     // does not know or use its own org id.
     string org_id = 36;
     string org_name = 37;
+    bool org_redirected = 43;
+
     bool debug_mode = 41;
 
     // The services that will run at initialization. Note this is not
     // set in the config file by the user but is propagated from the
     // startup code.
     ServerServicesConfig services = 38;
+
+    // Specifies various security related configuration options for
+    // the server.
+    Security security = 42;
 
     // The Velociraptor server may be placed into "lockdown"
     // mode. While in lockdown mode certain permissions are denied -

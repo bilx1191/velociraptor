@@ -13,11 +13,11 @@ import (
 
 	"github.com/Velocidex/ordereddict"
 	"github.com/stretchr/testify/suite"
+	acl_proto "www.velocidex.com/golang/velociraptor/acls/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/file_store/test_utils"
-	"www.velocidex.com/golang/velociraptor/flows/proto"
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/logging"
@@ -32,6 +32,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/vtesting/assert"
 	"www.velocidex.com/golang/velociraptor/vtesting/goldie"
 	"www.velocidex.com/golang/vfilter"
+	"www.velocidex.com/golang/vfilter/types"
 
 	// Load all needed plugins
 	_ "www.velocidex.com/golang/velociraptor/accessors/data"
@@ -199,6 +200,7 @@ func (self *TestSuite) SetupTest() {
 	self.ConfigObj.Services.HuntDispatcher = true
 	self.ConfigObj.Services.HuntManager = true
 	self.ConfigObj.Services.ServerArtifacts = true
+	self.ConfigObj.Services.SchedulerService = true
 	self.LoadArtifactsIntoConfig([]string{customCollectionWithTypes})
 	self.LoadArtifactsIntoConfig(importHuntArtifacts)
 	self.ConfigObj.Frontend.Certificate = TestFrontendCertificate
@@ -208,11 +210,21 @@ func (self *TestSuite) SetupTest() {
 
 	collector.Clock = utils.NewMockClock(time.Unix(1602103388, 0))
 	reporting.Clock = collector.Clock
+
+	users_manager := services.GetUserManager()
+	err := users_manager.AddUserToOrg(
+		self.Ctx, services.AddNewUser,
+		utils.GetSuperuserName(self.ConfigObj),
+		"admin", []string{"root"},
+		&acl_proto.ApiClientACL{
+			Roles: []string{"administrator"},
+		})
+	assert.NoError(self.T(), err)
 }
 
 func (self *TestSuite) mockInfo(scope vfilter.Scope) vfilter.Scope {
 	// Mock the info plugin for stable host.json
-	mock_info := remapping.NewMockerPlugin("info", []*ordereddict.Dict{
+	mock_info := remapping.NewMockerPlugin("info", []types.Any{
 		ordereddict.NewDict().
 			Set("Hostname", "TestHost").
 			Set("HostID", "1234-56")})
@@ -242,7 +254,7 @@ func (self *TestSuite) TestCollectionWithDirectories() {
 	output := filepath.Join(dir, "output.zip")
 	builder := services.ScopeBuilder{
 		Config:     self.ConfigObj,
-		ACLManager: acl_managers.NullACLManager{},
+		ACLManager: acl_managers.NewServerACLManager(self.ConfigObj, "admin"),
 		Logger: logging.NewPlainLogger(
 			self.ConfigObj, &logging.FrontendComponent),
 		Env: ordereddict.NewDict(),
@@ -256,7 +268,7 @@ func (self *TestSuite) TestCollectionWithDirectories() {
 
 	scope = self.mockInfo(scope)
 
-	for _ = range (collector.CollectPlugin{}).Call(self.Ctx,
+	for range (collector.CollectPlugin{}).Call(self.Ctx,
 		scope, ordereddict.NewDict().
 			Set("artifacts", []string{"Custom.Uploader"}).
 			Set("args", ordereddict.NewDict().
@@ -297,7 +309,7 @@ func (self *TestSuite) TestCollectionWithDirectories() {
 			Set("accessor", "collector").
 			Set("root", root_path_spec)) {
 		line := json.MustMarshalString(row)
-		if strings.Contains(line, "/Subdir/data/hello.txt\"") {
+		if strings.Contains(line, `/Subdir/data/hello.txt\"`) {
 			found = true
 		}
 	}
@@ -320,7 +332,7 @@ func (self *TestSuite) TestCollectionWithDirectories() {
 			Set("accessor", "collector").
 			Set("root", root_path_spec)) {
 		line := json.MustMarshalString(row)
-		if strings.Contains(line, "/Subdir/data/hello.txt\"") {
+		if strings.Contains(line, `/Subdir/data/hello.txt\"`) {
 			found = true
 		}
 	}
@@ -343,7 +355,7 @@ func (self *TestSuite) TestCollectionWithArtifacts() {
 
 	builder := services.ScopeBuilder{
 		Config:     self.ConfigObj,
-		ACLManager: acl_managers.NullACLManager{},
+		ACLManager: acl_managers.NewServerACLManager(self.ConfigObj, "admin"),
 		Logger: logging.NewPlainLogger(
 			self.ConfigObj, &logging.FrontendComponent),
 		Env: ordereddict.NewDict(),
@@ -366,6 +378,8 @@ func (self *TestSuite) TestCollectionWithArtifacts() {
 		results = append(results, row)
 	}
 
+	_ = results
+
 	zip_contents, err := openZipFile(output_file.Name())
 	assert.NoError(self.T(), err)
 
@@ -383,7 +397,7 @@ func (self *TestSuite) TestCollectionWithTypes() {
 
 	builder := services.ScopeBuilder{
 		Config:     self.ConfigObj,
-		ACLManager: acl_managers.NullACLManager{},
+		ACLManager: acl_managers.NewServerACLManager(self.ConfigObj, "admin"),
 		Logger:     logging.NewPlainLogger(self.ConfigObj, &logging.FrontendComponent),
 		Env:        ordereddict.NewDict(),
 	}
@@ -407,11 +421,71 @@ func (self *TestSuite) TestCollectionWithTypes() {
 		results = append(results, row)
 	}
 
+	_ = results
+
 	zip_contents, err := openZipFile(output_file.Name())
 	assert.NoError(self.T(), err)
 
 	goldie.Assert(self.T(), "TestCollectionWithTypes",
 		json.MustMarshalIndent(transformZipContent(self.T(), zip_contents)))
+}
+
+func (self *TestSuite) TestCollectionHonorsSourcePreconditions() {
+	defer utils.SetFlowIdForTests("F.1234")()
+
+	outputFile, err := tempfile.TempFile("zip")
+	assert.NoError(self.T(), err)
+	outputFile.Close()
+	defer os.Remove(outputFile.Name())
+
+	builder := services.ScopeBuilder{
+		Config:     self.ConfigObj,
+		ACLManager: acl_managers.NewServerACLManager(self.ConfigObj, "admin"),
+		Logger:     logging.NewPlainLogger(self.ConfigObj, &logging.FrontendComponent),
+		Env:        ordereddict.NewDict(),
+	}
+
+	manager, err := services.GetRepositoryManager(self.ConfigObj)
+	assert.NoError(self.T(), err)
+
+	scope := manager.BuildScope(builder)
+	defer scope.Close()
+
+	scope = self.mockInfo(scope)
+
+	artifactDefinition := `
+name: Custom.TestArtifactPrecondition
+sources:
+- name: Upload
+  precondition: SELECT * FROM scope() WHERE FALSE
+  query: |
+    SELECT upload(
+      file="should-not-upload",
+      accessor="data",
+      name="precondition.db") AS Upload
+    FROM scope()
+`
+
+	args := ordereddict.NewDict().
+		Set("artifacts", []string{"Custom.TestArtifactPrecondition"}).
+		Set("artifact_definitions", artifactDefinition).
+		Set("output", outputFile.Name())
+
+	for range (collector.CollectPlugin{}).Call(
+		context.Background(), scope, args) {
+	}
+
+	zipContents, err := openZipFile(outputFile.Name())
+	assert.NoError(self.T(), err)
+
+	for _, key := range zipContents.Keys() {
+		if strings.Contains(key, "precondition.db") ||
+			strings.Contains(key, "Custom.TestArtifactPrecondition") {
+			self.T().Fatalf(
+				"source precondition was ignored; unexpected archive entry %q",
+				key)
+		}
+	}
 }
 
 func (self *TestSuite) TestCollectionWithUpload() {
@@ -424,7 +498,7 @@ func (self *TestSuite) TestCollectionWithUpload() {
 
 	builder := services.ScopeBuilder{
 		Config:     self.ConfigObj,
-		ACLManager: acl_managers.NullACLManager{},
+		ACLManager: acl_managers.NewServerACLManager(self.ConfigObj, "admin"),
 		Logger:     logging.NewPlainLogger(self.ConfigObj, &logging.FrontendComponent),
 		Env:        ordereddict.NewDict(),
 	}
@@ -447,6 +521,8 @@ func (self *TestSuite) TestCollectionWithUpload() {
 		results = append(results, row)
 	}
 
+	_ = results
+
 	zip_contents, err := openZipFile(output_file.Name())
 	assert.NoError(self.T(), err)
 
@@ -461,7 +537,7 @@ func (self *TestSuite) TestCollectionWithUpload() {
 			Set("client_id", "C.30b949dd33e1330a").
 			Set("hostname", "MyNewHost").
 			Set("filename", output_file.Name()))
-	context, ok := result.(*proto.ArtifactCollectorContext)
+	context, ok := result.(*flows_proto.ArtifactCollectorContext)
 	assert.True(self.T(), ok)
 
 	golden.Set("artifacts_with_results", context.ArtifactsWithResults)
@@ -470,7 +546,7 @@ func (self *TestSuite) TestCollectionWithUpload() {
 	flow_path_manager := paths.NewFlowPathManager(
 		"C.30b949dd33e1330a", "F.1234")
 
-	data, err := readImportedFile(self.Ctx, scope, self.ConfigObj,
+	data, err := readImportedFile(scope, self.ConfigObj,
 		flow_path_manager.UploadMetadata())
 	assert.NoError(self.T(), err)
 
@@ -483,7 +559,7 @@ func (self *TestSuite) TestCollectionWithUpload() {
 		json.MustMarshalIndent(golden))
 }
 
-func readImportedFile(ctx context.Context,
+func readImportedFile(
 	scope vfilter.Scope,
 	config_obj *config_proto.Config,
 	src api.FSPathSpec) (string, error) {
@@ -494,7 +570,7 @@ func readImportedFile(ctx context.Context,
 		return "", err
 	}
 
-	data, err := ioutil.ReadAll(reader)
+	data, err := io.ReadAll(reader)
 	if err != nil && err != io.EOF {
 		return "", err
 	}

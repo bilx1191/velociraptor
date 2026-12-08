@@ -60,7 +60,7 @@ func (self DelayPlugin) Call(ctx context.Context,
 	sub_ctx, cancel := context.WithCancel(ctx)
 
 	go func() {
-		defer vql_subsystem.RegisterMonitor("delay", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "delay", args)()
 		defer cancel()
 
 		wg := &sync.WaitGroup{}
@@ -103,7 +103,10 @@ func (self DelayPlugin) Call(ctx context.Context,
 
 					if row_container.due.After(now) {
 						// Wait until it is time.
-						utils.SleepWithCtx(sub_ctx, row_container.due.Sub(now))
+						if !utils.SleepWithCtx(
+							sub_ctx, row_container.due.Sub(now)) {
+							return
+						}
 					}
 
 					select {
@@ -156,10 +159,10 @@ func (self DelayPlugin) Info(
 	scope vfilter.Scope,
 	type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name: "delay",
-		Doc:  "Executes 'query' and delays relaying the rows by the specified number of seconds.",
-
-		ArgType: type_map.AddType(scope, &DelayPluginArgs{}),
+		Name:     "delay",
+		Doc:      "Executes 'query' and delays relaying the rows by the specified number of seconds.",
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		ArgType:  type_map.AddType(scope, &DelayPluginArgs{}),
 	}
 }
 

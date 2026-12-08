@@ -1,18 +1,21 @@
+//go:build config_check
+// +build config_check
+
 package main
 
 import (
 	"fmt"
-	"io/ioutil"
 	"os"
 	"reflect"
 	"regexp"
 	"strings"
 	"unicode"
 
-	"github.com/Velocidex/yaml/v2"
+	kingpin "github.com/alecthomas/kingpin/v2"
 	"github.com/davecgh/go-spew/spew"
-	kingpin "gopkg.in/alecthomas/kingpin.v2"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
+	"www.velocidex.com/golang/velociraptor/utils"
 )
 
 var (
@@ -21,7 +24,7 @@ var (
 		"Yaml filename to read (server.config.yaml)").Required().String()
 	tagRegEx = regexp.MustCompile("json:\"([^,]+)")
 
-	// Usually deprecated fields we dont want people to use so we dont
+	// Usually deprecated fields we don't want people to use so we don't
 	// document them.
 	hidden_fields = []string{
 		"sub_authenticators",
@@ -31,6 +34,28 @@ var (
 		"Client.version",
 		"Client.server_version",
 		"Client.local_buffer.filename",
+		"Client.dns_cache_refresh_min",
+		"Client.Logging",
+		"Client.Logging.output_directory",
+		"Client.Logging.separate_logs_per_component",
+		"Client.Logging.rotation_time",
+		"Client.Logging.max_age",
+		"Client.Logging.debug",
+		"Client.Logging.debug.rotation_time",
+		"Client.Logging.debug.max_age",
+		"Client.Logging.debug.disabled",
+		"Client.Logging.info",
+		"Client.Logging.info.rotation_time",
+		"Client.Logging.info.max_age",
+		"Client.Logging.info.disabled",
+		"Client.Logging.error",
+		"Client.Logging.error.rotation_time",
+		"Client.Logging.error.max_age",
+		"Client.Logging.error.disabled",
+		"Client.Logging.remote_syslog_server",
+		"Client.Logging.remote_syslog_protocol",
+		"Client.Logging.remote_syslog_components",
+
 		"GUI.internal_cidr",
 		"GUI.vpn_cidr",
 		"GUI.authenticator.sub_authenticators",
@@ -70,6 +95,7 @@ var (
 		"remappings",
 		"org_id",
 		"org_name",
+		"org_redirected",
 		"analysis_target",
 		"services",
 		"Client.disable_compression",
@@ -77,18 +103,33 @@ var (
 		"defaults.max_vfs_directory_size",
 		"Datastore.remote_datastore_rpc_deadline",
 
+		// Deprecated fields that were moved to security:
+		"defaults.inflight_check_time",
+		"defaults.allowed_plugins",
+		"defaults.allowed_functions",
+		"defaults.allowed_accessors",
+		"defaults.denied_plugins",
+		"defaults.denied_functions",
+		"defaults.denied_accessors",
+		"defaults.lockdown_denied_permissions",
+		"defaults.certificate_validity_days",
+
 		// Fields that are already handled but their default value is
 		// false or 0.
 		"GUI.use_plain_http",
 		"GUI.links.disabled",
 		"GUI.authenticator.oidc_issuer",
 		"GUI.authenticator.claims.roles",
+		"GUI.authenticator.claims.allow_unverified_email",
+		"GUI.authenticator.claims.override_acls",
 		"GUI.authenticator.oidc_debug",
+		"GUI.authenticator.disable_email_to_sub_pin",
 		"Frontend.use_plain_http",
 		"Frontend.require_client_certificates",
 		"defaults.disable_unicode_usernames",
 		"Client.panic_file",
 		"GUI.authenticator.saml_allow_idp_initiated",
+		"GUI.redirected_orgs.api_config",
 
 		"Client.nanny_max_connection_delay",
 		"Client.prevent_execve",
@@ -101,6 +142,7 @@ var (
 		"Frontend.resources.default_log_batch_time",
 		"Frontend.resources.default_monitoring_log_batch_time",
 		"Frontend.resources.disable_file_buffering",
+		"Frontend.resources.client_info_skip_writing_legacy_records",
 		"defaults.notebook_memory_low_water_mark",
 		"defaults.notebook_memory_high_water_mark",
 		"defaults.event_change_notify_all_clients",
@@ -119,6 +161,13 @@ var (
 		"Frontend.proxy_config.ignore_environment",
 		"defaults.disable_active_inflight_checks",
 		"defaults.write_internal_events",
+		"security.secrets_dek",
+		"security.vql_must_use_secrets",
+		"security.disable_inventory_service_external_access",
+		"security.client_self_labels_regex",
+
+		// Fields that should not really be set so they are hidden
+		"security.allow_ancient_clients",
 	}
 )
 
@@ -250,11 +299,11 @@ func parse_config(filename string) error {
 		return err
 	}
 
-	serialized, err := ioutil.ReadAll(fd)
+	serialized, err := utils.ReadAllWithLimit(fd, constants.MAX_MEMORY)
 	if err != nil {
 		return err
 	}
-	err = yaml.Unmarshal(serialized, config)
+	err = utils.YamlUnmarshalStrict(serialized, config)
 	if err != nil {
 		return err
 	}

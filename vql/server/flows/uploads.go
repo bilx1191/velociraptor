@@ -14,7 +14,6 @@ import (
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/uploads"
 	"www.velocidex.com/golang/velociraptor/utils"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -37,7 +36,7 @@ func (self UploadsPlugins) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("uploads", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "uploads", args)()
 
 		err := vql_subsystem.CheckAccess(scope, acls.READ_RESULTS)
 		if err != nil {
@@ -111,6 +110,7 @@ func (self UploadsPlugins) Call(
 					Set("file_size", upload.Size).
 					Set("uploaded_size", upload.Size).
 					Set("vfs_path", vfs_path).
+					Set("client_path", "").
 					Set("Upload", uploads.UploadResponse{
 						Path:       vfs_path.String(),
 						Size:       upload.Size,
@@ -227,6 +227,8 @@ func readFlowUploads(
 			pathspec = path_specs.NewUnsafeFilestorePath(
 				utils.SplitComponents(vfs_path)...).
 				SetType(api.PATH_TYPE_FILESTORE_ANY)
+
+			row.Set("client_path", "")
 		}
 
 		row.Update("vfs_path", pathspec)
@@ -254,7 +256,8 @@ func (self UploadsPlugins) Info(
 		Name:     "uploads",
 		Doc:      "Retrieve information about a flow's uploads.",
 		ArgType:  type_map.AddType(scope, &UploadsPluginsArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.READ_RESULTS).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.READ_RESULTS).Build(),
+		Version:  2,
 	}
 }
 

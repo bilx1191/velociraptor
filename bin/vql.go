@@ -19,18 +19,20 @@ package main
 
 import (
 	"fmt"
-	"io/ioutil"
+	"go/build"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 
-	"github.com/Velocidex/yaml/v2"
 	"www.velocidex.com/golang/velociraptor/accessors"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	"www.velocidex.com/golang/velociraptor/config"
+	"www.velocidex.com/golang/velociraptor/constants"
 	logging "www.velocidex.com/golang/velociraptor/logging"
-	"www.velocidex.com/golang/velociraptor/utils"
-	vutils "www.velocidex.com/golang/velociraptor/utils"
+	utils "www.velocidex.com/golang/velociraptor/utils"
+	"www.velocidex.com/golang/velociraptor/utils/yaml"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter/types"
 )
@@ -65,9 +67,8 @@ func formatPlugins(
 		if pres {
 			record += "Arg | Description | Type\n"
 			record += "----|-------------|-----\n"
-			for _, k := range arg_desc.Fields.Keys() {
-				v_any, _ := arg_desc.Fields.Get(k)
-				v, ok := v_any.(*types.TypeReference)
+			for _, i := range arg_desc.Fields.Items() {
+				v, ok := i.Value.(*types.TypeReference)
 				if !ok {
 					continue
 				}
@@ -87,7 +88,7 @@ func formatPlugins(
 					doc = matches[1]
 				}
 				record += fmt.Sprintf(
-					"%s | %s | %s %s\n", k, doc, target, required)
+					"%s | %s | %s %s\n", i.Key, doc, target, required)
 			}
 		}
 
@@ -122,9 +123,8 @@ func formatFunctions(
 		if pres {
 			record += "Arg | Description | Type\n"
 			record += "----|-------------|-----\n"
-			for _, k := range arg_desc.Fields.Keys() {
-				v_any, _ := arg_desc.Fields.Get(k)
-				v, ok := v_any.(*types.TypeReference)
+			for _, i := range arg_desc.Fields.Items() {
+				v, ok := i.Value.(*types.TypeReference)
 				if !ok {
 					continue
 				}
@@ -144,7 +144,7 @@ func formatFunctions(
 					doc = matches[1]
 				}
 				record += fmt.Sprintf(
-					"%s | %s | %s %s\n", k, doc, target, required)
+					"%s | %s | %s %s\n", i.Key, doc, target, required)
 			}
 		}
 
@@ -184,20 +184,16 @@ func doVQLList() error {
 	fmt.Println("Accessors")
 	fmt.Println("===========")
 	fmt.Println("")
-	description := accessors.DescribeAccessors()
-	keys := description.Keys()
-	sort.Strings(keys)
-	if description != nil {
-		for _, k := range keys {
-			v, _ := description.Get(k)
-			fmt.Printf("**%s**: %s\n\n", k, v)
-		}
+	for _, description := range accessors.DescribeAccessors() {
+		fmt.Printf("**%s**: %s\n\n", description.Name,
+			description.Description)
 	}
 
 	return nil
 }
 
-func getOldItem(name, item_type string, old_data []*api_proto.Completion) *api_proto.Completion {
+func getOldItem(name, item_type string,
+	old_data []*api_proto.Completion) *api_proto.Completion {
 	for _, item := range old_data {
 		if item.Name == name && item.Type == item_type {
 			return item
@@ -211,30 +207,47 @@ func exportAccessors(old_data []*api_proto.Completion) []*api_proto.Completion {
 
 	platform := vql_subsystem.GetMyPlatform()
 
-	description := accessors.DescribeAccessors()
-	if description == nil {
-		return completions
-	}
+	lookup := make(map[string]*accessors.AccessorDescriptor)
 
-	for _, k := range description.Keys() {
-		v, _ := description.Get(k)
-		v_str, ok := v.(string)
-		if !ok {
-			continue
-		}
-
-		new_item := getOldItem(k, "Accessor", old_data)
-		if new_item == nil {
-			new_item = &api_proto.Completion{
-				Name:        k,
-				Description: v_str,
-				Type:        "Accessor",
+	for _, description := range accessors.DescribeAccessors() {
+		lookup[description.Name] = description
+		var metadata map[string]string
+		desc_md := description.Metadata()
+		if desc_md.Len() > 0 {
+			metadata = make(map[string]string)
+			for _, i := range desc_md.Items() {
+				metadata[i.Key] = utils.ToString(i.Value)
 			}
 		}
 
-		if !vutils.InString(new_item.Platforms, platform) {
+		new_item := getOldItem(description.Name, "Accessor", old_data)
+		if new_item == nil {
+			new_item = &api_proto.Completion{
+				Name:        description.Name,
+				Description: description.Description,
+				Type:        "Accessor",
+				Metadata:    metadata,
+				Version:     uint64(description.Version),
+			}
+		} else {
+			// Update the record with new information
+			new_item.Metadata = metadata
+			new_item.Version = uint64(description.Version)
+		}
+
+		if !utils.InString(new_item.Platforms, platform) {
 			new_item.Platforms = append(new_item.Platforms, platform)
 			sort.Strings(new_item.Platforms)
+		}
+
+		if description.ArgType != nil {
+			scope := vql_subsystem.MakeScope()
+			type_map := types.NewTypeMap()
+			arg_desc, ok := type_map.Get(scope,
+				type_map.AddType(scope, description.ArgType))
+			if ok {
+				addTypeDescription(new_item, arg_desc)
+			}
 		}
 
 		completions = append(completions, new_item)
@@ -244,7 +257,7 @@ func exportAccessors(old_data []*api_proto.Completion) []*api_proto.Completion {
 	// implementation. They could be defined in other architectures.
 	for _, i := range old_data {
 		if i.Type == "Accessor" {
-			_, pres := description.Get(i.Name)
+			_, pres := lookup[i.Name]
 			if !pres {
 				completions = append(completions, i)
 			}
@@ -272,9 +285,10 @@ func doVQLExport() error {
 
 	old_data := []*api_proto.Completion{}
 	if vql_info_export_old_file != nil {
-		data, err := ioutil.ReadAll(*vql_info_export_old_file)
+		data, err := utils.ReadAllWithLimit(*vql_info_export_old_file,
+			constants.MAX_MEMORY)
 		if err == nil {
-			err = yaml.Unmarshal(data, &old_data)
+			err = utils.YamlUnmarshalStrict(data, &old_data)
 			if err != nil {
 				return fmt.Errorf("Unmarshal file: %w", err)
 			}
@@ -283,7 +297,6 @@ func doVQLExport() error {
 
 	seen_plugins := make(map[string]bool)
 	seen_functions := make(map[string]bool)
-	platform := vql_subsystem.GetMyPlatform()
 	new_data := exportAccessors(old_data)
 
 	for _, item := range info.Plugins {
@@ -301,18 +314,19 @@ func doVQLExport() error {
 		// - Version
 		//
 		// This means that it is possible to edit the old vql.yaml
-		// file to include more detailed description and it wil not be
+		// file to include more detailed description and it will not be
 		// over-ridden by the new plugins. But any new arg
 		// descriptions are always copied from the running code.
 		new_item := getOldItem(item.Name, "Plugin", old_data)
 		var metadata map[string]string
 		if item.Metadata != nil {
 			metadata = make(map[string]string)
-			for _, k := range item.Metadata.Keys() {
-				v, _ := item.Metadata.GetString(k)
-				metadata[k] = v
+			for _, i := range item.Metadata.Items() {
+				metadata[i.Key] = utils.ToString(i.Value)
 			}
 		}
+
+		new_item.Platforms = getPlatforms(new_item)
 
 		if new_item == nil {
 			new_item = &api_proto.Completion{
@@ -331,40 +345,9 @@ func doVQLExport() error {
 			new_item.FreeFormArgs = item.FreeFormArgs
 		}
 
-		if !vutils.InString(new_item.Platforms, platform) {
-			new_item.Platforms = append(new_item.Platforms, platform)
-			sort.Strings(new_item.Platforms)
-		}
-
-		new_item.Platforms = utils.DeduplicateStringSlice(new_item.Platforms)
-		sort.Strings(new_item.Platforms)
-
 		arg_desc, pres := type_map.Get(scope, item.ArgType)
 		if pres {
-			for _, k := range arg_desc.Fields.Keys() {
-				v_any, _ := arg_desc.Fields.Get(k)
-				v, ok := v_any.(*types.TypeReference)
-				if !ok {
-					continue
-				}
-
-				arg := &api_proto.ArgDescriptor{
-					Repeated: v.Repeated,
-					Name:     k,
-					Type:     v.Target,
-				}
-
-				if strings.Contains(v.Tag, "required") {
-					arg.Required = true
-				}
-
-				matches := doc_regex.FindStringSubmatch(v.Tag)
-				if matches != nil {
-					arg.Description = matches[1]
-				}
-
-				new_item.Args = append(new_item.Args, arg)
-			}
+			addTypeDescription(new_item, arg_desc)
 		}
 		new_data = append(new_data, new_item)
 	}
@@ -380,9 +363,8 @@ func doVQLExport() error {
 		var metadata map[string]string
 		if item.Metadata != nil {
 			metadata = make(map[string]string)
-			for _, k := range item.Metadata.Keys() {
-				v, _ := item.Metadata.GetString(k)
-				metadata[k] = v
+			for _, i := range item.Metadata.Items() {
+				metadata[i.Key] = utils.ToString(i.Value)
 			}
 		}
 
@@ -403,40 +385,11 @@ func doVQLExport() error {
 			new_item.FreeFormArgs = item.FreeFormArgs
 		}
 
-		if !vutils.InString(new_item.Platforms, platform) {
-			new_item.Platforms = append(new_item.Platforms, platform)
-			sort.Strings(new_item.Platforms)
-		}
-
-		new_item.Platforms = utils.DeduplicateStringSlice(new_item.Platforms)
-		sort.Strings(new_item.Platforms)
+		new_item.Platforms = getPlatforms(new_item)
 
 		arg_desc, pres := type_map.Get(scope, item.ArgType)
 		if pres {
-			for _, k := range arg_desc.Fields.Keys() {
-				v_any, _ := arg_desc.Fields.Get(k)
-				v, ok := v_any.(*types.TypeReference)
-				if !ok {
-					continue
-				}
-
-				arg := &api_proto.ArgDescriptor{
-					Repeated: v.Repeated,
-					Type:     v.Target,
-					Name:     k,
-				}
-
-				if strings.Contains(v.Tag, "required") {
-					arg.Required = true
-				}
-
-				matches := doc_regex.FindStringSubmatch(v.Tag)
-				if matches != nil {
-					arg.Description = matches[1]
-				}
-
-				new_item.Args = append(new_item.Args, arg)
-			}
+			addTypeDescription(new_item, arg_desc)
 		}
 		new_data = append(new_data, new_item)
 	}
@@ -491,4 +444,90 @@ func init() {
 		}
 		return true
 	})
+}
+
+func addTypeDescription(new_item *api_proto.Completion, arg_desc *types.TypeDescription) {
+	// Clear the old args
+	new_item.Args = nil
+
+	for _, i := range arg_desc.Fields.Items() {
+		v, ok := i.Value.(*types.TypeReference)
+		if !ok {
+			continue
+		}
+
+		arg := &api_proto.ArgDescriptor{
+			Repeated: v.Repeated,
+			Name:     i.Key,
+			Type:     v.Target,
+		}
+
+		if strings.Contains(v.Tag, "required") {
+			arg.Required = true
+		}
+
+		matches := doc_regex.FindStringSubmatch(v.Tag)
+		if matches != nil {
+			arg.Description = matches[1]
+		}
+
+		new_item.Args = append(new_item.Args, arg)
+	}
+}
+
+func getPlatforms(item *api_proto.Completion) (res []string) {
+	target_file := item.Metadata["File"]
+	if target_file == "" {
+		if item.Metadata == nil {
+			item.Metadata = make(map[string]string)
+		}
+		item.Metadata["File"] = "Missing"
+		return nil
+	}
+
+	// Handle the vfilter package especially since some plugins are
+	// also defined there.
+	if strings.Contains(item.Metadata["Fn"], "vfilter") {
+		target_file = "../vfilter/" + target_file
+	}
+
+	dir, file := filepath.Split(target_file)
+
+	for _, pl := range []string{
+		"darwin_amd64_cgo",
+		"darwin_arm64_cgo",
+		"linux_amd64_cgo",
+		"linux_amd64_cgo_sumo",
+		"linux_arm64_cgo",
+		"windows_386_cgo",
+		"windows_amd64_cgo"} {
+		parts := strings.Split(pl, "_")
+
+		ctx := build.Default
+		ctx.GOOS = parts[0]
+		ctx.GOARCH = parts[1]
+		ctx.CgoEnabled = parts[2] == "cgo"
+		ctx.BuildTags = []string{"velomain", "aws", "server_vql", "yara", "extras", "release"}
+		if strings.Contains(pl, "sumo") {
+			ctx.BuildTags = append(ctx.BuildTags, "sumo")
+		}
+
+		matched, err := ctx.MatchFile(dir, file)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error reading file: %v\n", err)
+			continue
+		}
+
+		if matched {
+			res = append(res, pl)
+		}
+	}
+
+	// We were unable to resolve any of the files, just keep the old
+	// platforms.
+	if len(res) == 0 {
+		return item.Platforms
+	}
+
+	return res
 }

@@ -134,6 +134,16 @@ func (self *GuiTemplateEngine) Expand(values ...interface{}) interface{} {
 	default:
 		return t
 
+		// Support lambda functions.
+	case string:
+		lambda, err := vfilter.ParseLambda(t)
+		if err != nil {
+			self.Scope.Log("Expand of lambda: %v", err)
+			return t
+		}
+
+		return lambda.Reduce(self.ctx, self.Scope, []vfilter.Any{self.Scope})
+
 	case []*paths.NotebookCellQuery:
 		if len(t) == 0 { // No rows returned.
 			self.Scope.Log("Query produced no rows.")
@@ -177,7 +187,7 @@ func (self *GuiTemplateEngine) Import(artifact, name string) interface{} {
 	for _, report := range definition.Reports {
 		if report.Name == name {
 			// We parse the template for new definitions,
-			// we dont actually care about the output.
+			// we don't actually care about the output.
 			_, err := self.tmpl.Parse(SanitizeGoTemplates(report.Template))
 			if err != nil {
 				self.Error("Template Erorr: %v", err)
@@ -436,6 +446,10 @@ func (self *GuiTemplateEngine) Execute(report *artifacts_proto.Report) (string, 
 }
 
 func (self *GuiTemplateEngine) getMultiLineQuery(query string) (string, error) {
+	if query == "" {
+		return "", nil
+	}
+
 	t := self.tmpl.Lookup(query)
 	if t == nil {
 		return query, nil
@@ -588,7 +602,8 @@ func NewGuiTemplateEngine(
 
 	// Write logs to this result set.
 	log_writer, err := newNotebookCellLogger(ctx,
-		config_obj, notebook_cell_path_manager.Logs())
+		config_obj, notebook_cell_path_manager.Logs(),
+		base_engine.Scope)
 	if err != nil {
 		return nil, err
 	}
@@ -613,11 +628,34 @@ func NewGuiTemplateEngine(
 			"TimeChart":    template_engine.TimeChart,
 			"SigmaEditor":  template_engine.SigmaEditor,
 			"Timeline":     template_engine.Timeline,
-			"Get":          template_engine.getFunction,
+			"Get":          template_engine.GetFunction,
 			"Render":       template_engine.renderFunction,
 			"Expand":       template_engine.Expand,
 			"import":       template_engine.Import,
-			"str":          strval,
+			"bool": func(value interface{}) bool {
+				return scope.Bool(value)
+			},
+			"lt": func(x, y interface{}) bool {
+				return scope.Lt(x, y)
+			},
+			"gt": func(x, y interface{}) bool {
+				return scope.Gt(x, y)
+			},
+			"eq": func(x, y interface{}) bool {
+				return scope.Eq(x, y)
+			},
+			"not": func(x interface{}) bool {
+				return !scope.Bool(x)
+			},
+			"str": utils.ToString,
+
+			// Remove sprig's functions
+			"env": func() string {
+				return ""
+			},
+			"expandenv": func() string {
+				return ""
+			},
 		})
 	return template_engine, nil
 }
@@ -638,7 +676,8 @@ func NewBlueMondayPolicy() *bluemonday.Policy {
 	p.AllowAttrs("value", "params").OnElements("time-chart")
 	p.AllowAttrs("value").OnElements("velo-value")
 
-	//p.AllowNoAttrs().OnElements("accordion")
+	p.AllowAttrs("href", "icon", "style",
+		"t1", "text", "class").OnElements("velo-button")
 	p.AllowAttrs("params").OnElements("notebook-bar-chart")
 	p.AllowAttrs("params").OnElements("notebook-line-chart")
 	p.AllowAttrs("params").OnElements("notebook-scatter-chart")

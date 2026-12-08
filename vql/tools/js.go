@@ -9,6 +9,7 @@ import (
 	"github.com/Velocidex/ordereddict"
 	"github.com/robertkrimen/otto"
 	_ "github.com/robertkrimen/otto/underscore"
+	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -61,7 +62,8 @@ func (self *JSCompile) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("js", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "js", args)()
+	defer utils.RecoverVQL(scope)
 
 	arg := &JSCompileArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -85,9 +87,10 @@ func (self *JSCompile) Call(ctx context.Context,
 func (self JSCompile) Info(scope vfilter.Scope,
 	type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "js",
-		Doc:     "Compile and run javascript code.",
-		ArgType: type_map.AddType(scope, &JSCompileArgs{}),
+		Name:     "js",
+		Doc:      "Compile and run javascript code.",
+		ArgType:  type_map.AddType(scope, &JSCompileArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -103,7 +106,7 @@ func (self *JSCall) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("js_call", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "js_call", args)()
 
 	arg := &JSCallArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -146,9 +149,10 @@ func (self *JSCall) Call(ctx context.Context,
 func (self JSCall) Info(scope vfilter.Scope,
 	type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "js_call",
-		Doc:     "Compile and run javascript code.",
-		ArgType: type_map.AddType(scope, &JSCallArgs{}),
+		Name:     "js_call",
+		Doc:      "Compile and run javascript code.",
+		ArgType:  type_map.AddType(scope, &JSCallArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -164,7 +168,7 @@ func (self *JSSet) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("js_set", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "js_set", args)()
 
 	arg := &JSSetArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -204,9 +208,10 @@ func (self *JSSet) Call(ctx context.Context,
 func (self JSSet) Info(scope vfilter.Scope,
 	type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "js_set",
-		Doc:     "Set a variables value in the JS VM.",
-		ArgType: type_map.AddType(scope, &JSSetArgs{}),
+		Name:     "js_set",
+		Doc:      "Set a variables value in the JS VM.",
+		ArgType:  type_map.AddType(scope, &JSSetArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -221,7 +226,7 @@ func (self *JSGet) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("js_get", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "js_get", args)()
 
 	arg := &JSGetArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -251,9 +256,10 @@ func (self *JSGet) Call(ctx context.Context,
 func (self JSGet) Info(scope vfilter.Scope,
 	type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "js_get",
-		Doc:     "Get a variable's value from the JS VM.",
-		ArgType: type_map.AddType(scope, &JSGetArgs{}),
+		Name:     "js_get",
+		Doc:      "Get a variable's value from the JS VM.",
+		ArgType:  type_map.AddType(scope, &JSGetArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 

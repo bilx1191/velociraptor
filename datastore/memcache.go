@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -16,16 +15,17 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/file_store/path_specs"
 	"www.velocidex.com/golang/velociraptor/utils"
+	"www.velocidex.com/golang/velociraptor/vtesting"
 )
 
 var (
 	memcache_imp DataStore
 
 	internalError            = errors.New("Internal datastore error")
-	errorNotFound            = errors.New("Not found")
 	errorOversize            = errors.New("Oversize")
 	errorNoDirectoryMetadata = errors.New("No Directory Metadata")
 )
@@ -34,10 +34,10 @@ var (
 // tests.
 func registerGauge(g prometheus.Collector) {
 	prometheus.Unregister(g)
-	prometheus.Register(g)
+	_ = prometheus.Register(g)
 }
 
-func RegisterMemcacheDatastoreMetrics(db MemcacheStater) error {
+func RegisterMemcacheDatastoreMetrics(db MemcacheStater) {
 	// These might return an error if they are called more than once,
 	// but we assume under normal operation the config_obj does not
 	// change, therefore the datastore does not really change. So it
@@ -77,8 +77,6 @@ func RegisterMemcacheDatastoreMetrics(db MemcacheStater) error {
 			stats := db.Stats()
 			return float64(stats.DataItemSize)
 		}))
-
-	return nil
 }
 
 // Stored in data_cache contains bulk data.
@@ -131,7 +129,7 @@ func (self *DirectoryMetadata) Debug() string {
 }
 
 // An indication of how many bytes the entry is taking - for now use
-// the length of the path as a proxy for the full size so we dont need
+// the length of the path as a proxy for the full size so we don't need
 // to calculate too much.
 func (self *DirectoryMetadata) Bytes() int {
 	self.mu.Lock()
@@ -150,7 +148,7 @@ func (self *DirectoryMetadata) Set(urn api.DSPathSpec) {
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	// If we are full, next read will come from disk anyway so we dont
+	// If we are full, next read will come from disk anyway so we don't
 	// bother.
 	if self.full {
 		return
@@ -260,7 +258,7 @@ func (self *DirectoryLRUCache) NewDirectoryMetadata(path string) *DirectoryMetad
 		data:     make(map[string]api.DSPathSpec),
 		max_size: self.max_item_size,
 	}
-	self.Set(path, md)
+	_ = self.Set(path, md)
 	return md
 }
 
@@ -288,6 +286,7 @@ func NewDirectoryLRUCache(
 		result.Cache.Close()
 	}()
 
+	result.Cache.SetTTL(time.Hour)
 	result.Cache.SetCacheSizeLimit(max_size)
 	return result
 }
@@ -302,7 +301,7 @@ type MemcacheDatastore struct {
 
 	// Gets the relevant DirectoryMetadata for the URN. This function
 	// can be overriden in order to perform book keeping on
-	// itermediate DirectoryMetadata objects.  If it returns
+	// intermediate DirectoryMetadata objects.  If it returns
 	// errorNoDirectoryMetadata then we skip updating the metadata.
 	get_dir_metadata func(
 		dir_cache *DirectoryLRUCache,
@@ -326,7 +325,10 @@ func get_dir_metadata(
 
 	// Create top level and every level under it.
 	md = NewDirectoryMetadata(dir_cache.max_item_size)
-	dir_cache.Set(path, md)
+	err := dir_cache.Set(path, md)
+	if err != nil {
+		return nil, err
+	}
 
 	for len(urn.Components()) > 0 {
 		parent := urn.Dir()
@@ -335,7 +337,10 @@ func get_dir_metadata(
 		intermediate_md, ok := dir_cache.Get(path)
 		if !ok {
 			intermediate_md = NewDirectoryMetadata(dir_cache.max_item_size)
-			dir_cache.Set(path, intermediate_md)
+			err := dir_cache.Set(path, intermediate_md)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		key := urn.Base() + api.GetExtensionForDatastore(urn)
@@ -379,7 +384,8 @@ func (self *MemcacheDatastore) GetSubject(
 
 		if err != nil {
 			return fmt.Errorf(
-				"While opening %v: %w", urn.AsClientPath(), os.ErrNotExist)
+				"While opening %v: %w", urn.AsClientPath(),
+				utils.NotFoundError)
 		}
 	}
 
@@ -408,7 +414,7 @@ func unmarshalData(serialized_content []byte,
 
 	if err != nil {
 		return fmt.Errorf("While decoding %v: %w",
-			urn.AsClientPath(), os.ErrNotExist)
+			urn.AsClientPath(), utils.NotFoundError)
 	}
 	return nil
 }
@@ -418,10 +424,10 @@ func (self *MemcacheDatastore) Healthy() error {
 }
 
 func (self *MemcacheDatastore) SetTimeout(duration time.Duration) {
-	self.data_cache.SetTTL(duration)
+	_ = self.data_cache.SetTTL(duration)
 	self.data_cache.SkipTTLExtensionOnHit(true)
 
-	self.dir_cache.SetTTL(duration)
+	_ = self.dir_cache.SetTTL(duration)
 	self.dir_cache.SkipTTLExtensionOnHit(true)
 }
 
@@ -453,6 +459,7 @@ func (self *MemcacheDatastore) SetSubjectWithCompletion(
 		var wg sync.WaitGroup
 		wg.Add(1)
 		defer wg.Wait()
+
 		completion = wg.Done
 	}
 
@@ -487,6 +494,15 @@ func (self *MemcacheDatastore) SetData(
 	config_obj *config_proto.Config,
 	urn api.DSPathSpec, data []byte) (err error) {
 
+	max_size := uint64(constants.MAX_DATASTORE_OBJECTS)
+	if config_obj.Datastore.MaxObjectSize > 0 {
+		max_size = config_obj.Datastore.MaxObjectSize
+	}
+
+	if uint64(len(data)) > max_size {
+		return utils.Wrap(utils.MemoryError, "Datastore object exceeded")
+	}
+
 	err = self.data_cache.Set(
 		AsDatastoreFilename(self, config_obj, urn), &BulkData{
 			data: data,
@@ -510,12 +526,42 @@ func (self *MemcacheDatastore) SetData(
 	return err
 }
 
+func (self *MemcacheDatastore) Stat(config_obj *config_proto.Config,
+	urn api.DSPathSpec) (api.FileInfo, error) {
+
+	filename := AsDatastoreFilename(self, config_obj, urn)
+	err := checkPath(filename)
+	if err != nil {
+		return nil, err
+	}
+
+	bulk_data_any, err := self.data_cache.Get(filename)
+	if err != nil {
+		return nil, err
+	}
+
+	// TODO ensure caches are map[string][]byte)
+	bulk_data, ok := bulk_data_any.(*BulkData)
+	if !ok {
+		return nil, internalError
+	}
+
+	return &vtesting.MockFileInfo{
+		Name_:     urn.Base(),
+		PathSpec_: urn.AsFilestorePath(),
+		FullPath_: filename,
+		Mode_:     0664,
+		Size_:     int64(len(bulk_data.data)),
+	}, nil
+}
+
 func (self *MemcacheDatastore) DeleteSubjectWithCompletion(
 	config_obj *config_proto.Config,
 	urn api.DSPathSpec, completion func()) error {
 
 	err := self.DeleteSubject(config_obj, urn)
-	if completion != nil {
+	if completion != nil &&
+		!utils.CompareFuncs(completion, utils.SyncCompleter) {
 		completion()
 	}
 
@@ -559,7 +605,7 @@ func (self *MemcacheDatastore) SetChildren(
 		md = self.dir_cache.NewDirectoryMetadata(path)
 	}
 
-	// If the directory is full we dont add new children to it.
+	// If the directory is full we don't add new children to it.
 	if md.IsFull() {
 		return
 	}
@@ -568,7 +614,7 @@ func (self *MemcacheDatastore) SetChildren(
 		md.Set(child)
 	}
 
-	self.dir_cache.Set(path, md)
+	_ = self.dir_cache.Set(path, md)
 }
 
 // Lists all the children of a URN.
@@ -591,9 +637,7 @@ func (self *MemcacheDatastore) ListChildren(
 	}
 
 	result := make([]api.DSPathSpec, 0, md.Len())
-	for _, v := range md.Items() {
-		result = append(result, v)
-	}
+	result = append(result, md.Items()...)
 
 	return result, nil
 }
@@ -606,8 +650,8 @@ func (self *MemcacheDatastore) Close() {
 
 // Clear the cache and drop the data on the floor.
 func (self *MemcacheDatastore) Clear() {
-	self.data_cache.Purge()
-	self.dir_cache.Purge()
+	_ = self.data_cache.Purge()
+	_ = self.dir_cache.Purge()
 }
 
 func (self *MemcacheDatastore) GetForTests(
@@ -645,7 +689,8 @@ func (self *MemcacheDatastore) SetBuffer(
 	urn api.DSPathSpec, data []byte, completion func()) error {
 
 	err := self.SetData(config_obj, urn, data)
-	if completion != nil {
+	if completion != nil &&
+		!utils.CompareFuncs(completion, utils.SyncCompleter) {
 		completion()
 	}
 	return err
@@ -664,9 +709,9 @@ func (self *MemcacheDatastore) Dump() []api.DSPathSpec {
 	result := make([]api.DSPathSpec, 0)
 
 	for _, key := range self.dir_cache.GetKeys() {
-		md, _ := self.dir_cache.Get(key)
-		for _, spec := range md.Items() {
-			result = append(result, spec)
+		md, ok := self.dir_cache.Get(key)
+		if ok {
+			result = append(result, md.Items()...)
 		}
 	}
 	return result

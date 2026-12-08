@@ -106,6 +106,8 @@ class TextViewTab extends React.Component {
 
         api.get_blob(this.props.url, params, this.source.token).then(
             response=>{
+                if (response.cancel) return;
+
                 let content_range = response.blob && response.blob.headers &&
                     response.blob.headers["content-range"];
                 if(content_range) {
@@ -269,6 +271,8 @@ class HexViewTab  extends React.Component {
 
         api.get_blob(this.props.url, params, this.source.token).then(
             response=>{
+                if (response.cancel) return;
+
                 const view = new Uint8Array(response.data);
                 this.setState({
                     base_offset: params.offset,
@@ -411,10 +415,10 @@ class InspectDialog extends React.Component {
                                     size={this.props.size}/>
                     }
                   </Tab>
-                  <Tab eventKey="details" title={T("Details")}>
+                  <Tab eventKey="details" title={T("Download")}>
                     { this.state.tab === "details" &&
                       <>
-                        <Download fs_components={components}
+                        <Download fs_components={this.props.params.fs_components}
                                   filename={filename}
                                   text={filename}/>
 
@@ -485,7 +489,7 @@ export default class PreviewUpload extends Component {
         }
 
         let accessor = upload.Accessor || "auto";
-        let components = this.props.upload.Components;
+        let components = this.props.upload.Components || [];
         if (_.isUndefined(components)) {
             // No components available - do our best
             let path = (this.props.upload.Path || "");
@@ -526,6 +530,7 @@ export default class PreviewUpload extends Component {
 
         api.get_blob(url, params, this.source.token).then(
             response=>{
+                if (response.cancel) return;
                 if(response.data && response.data.error) {
                     this.setState({error: true});
 
@@ -606,6 +611,7 @@ const normalizeComponentList = (components, client_id, flow_id, accessor)=>{
 
     switch (components[0]) {
     case "clients":
+    case "downloads":
     case "notebooks":
     case "hunts":
         // It is a filestore path already

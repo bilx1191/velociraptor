@@ -1,8 +1,8 @@
 package vhdx
 
 import (
+	"errors"
 	"io"
-	"os"
 	"sync"
 
 	"www.velocidex.com/golang/velociraptor/accessors"
@@ -31,7 +31,7 @@ func (self *VHDXFile) Read(buff []byte) (int, error) {
 	defer self.mu.Unlock()
 
 	n, err := self.reader.ReadAt(buff, self.offset)
-	if err != nil {
+	if err != nil && !errors.Is(err, io.EOF) {
 		return 0, err
 	}
 
@@ -47,9 +47,10 @@ func (self *VHDXFile) Seek(offset int64, whence int) (int64, error) {
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	if whence == os.SEEK_SET {
+	switch whence {
+	case io.SeekStart:
 		self.offset = offset
-	} else if whence == os.SEEK_CUR {
+	case io.SeekCurrent:
 		self.offset += offset
 	}
 	return self.offset, nil
@@ -83,7 +84,10 @@ func GetVHDXImage(full_path *accessors.OSPath, scope vfilter.Scope) (
 		pathspec.DelegatePath = pathspec.Path
 		pathspec.DelegateAccessor = "auto"
 		pathspec.Path = "/"
-		full_path.SetPathSpec(pathspec)
+		err := full_path.SetPathSpec(pathspec)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	accessor, err := accessors.GetAccessor(pathspec.DelegateAccessor, scope)
@@ -96,7 +100,11 @@ func GetVHDXImage(full_path *accessors.OSPath, scope vfilter.Scope) (
 }
 
 func init() {
-	accessors.Register("vhdx", zip.NewGzipFileSystemAccessor(
-		accessors.MustNewLinuxOSPath(""), GetVHDXImage),
-		`Allow reading a VHDX file.`)
+	accessors.Register(accessors.DescribeAccessor(
+		zip.NewGzipFileSystemAccessor(
+			accessors.MustNewLinuxOSPath(""), GetVHDXImage),
+		accessors.AccessorDescriptor{
+			Name:        "vhdx",
+			Description: `Allow reading a VHDX file.`,
+		}))
 }

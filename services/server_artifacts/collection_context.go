@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Velocidex/ordereddict"
+	"github.com/alitto/pond/v2"
 	"github.com/go-errors/errors"
 	"google.golang.org/protobuf/proto"
 	"www.velocidex.com/golang/velociraptor/actions"
@@ -19,11 +20,15 @@ import (
 	crypto_proto "www.velocidex.com/golang/velociraptor/crypto/proto"
 	"www.velocidex.com/golang/velociraptor/executor/throttler"
 	"www.velocidex.com/golang/velociraptor/file_store"
+	"www.velocidex.com/golang/velociraptor/flows"
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
+	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	artifact_paths "www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/result_sets"
 	"www.velocidex.com/golang/velociraptor/services"
+	"www.velocidex.com/golang/velociraptor/services/journal"
 	"www.velocidex.com/golang/velociraptor/services/launcher"
 	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
@@ -41,11 +46,16 @@ type contextManager struct {
 
 	// This is our parent context - it needs to remain alive after
 	// Cancel() so we can write the collection results
-	ctx context.Context
+	// ctx context.Context
 
 	// The sub context will be cancelled by Cancel()
-	sub_ctx    context.Context
-	cancel     func()
+	sub_ctx context.Context
+	cancel  func()
+
+	// Set to true when we cancel the flow. Prevents writing out of
+	// place data.
+	cancelled bool
+
 	wg         *sync.WaitGroup
 	session_id string
 
@@ -63,16 +73,22 @@ type contextManager struct {
 
 func NewCollectionContextManager(
 	ctx context.Context,
-	wg *sync.WaitGroup,
 	config_obj *config_proto.Config,
 	req *crypto_proto.FlowRequest,
 	collection_context *flows_proto.ArtifactCollectorContext) (
 	CollectionContextManager, error) {
 
 	flow_id := collection_context.SessionId
+
+	// The cancel is actually embedded in the CollectionContextManager
+	// and will be closed when Close() is called.
+
+	//nolint:govet
 	sub_ctx, cancel := context.WithCancel(ctx)
+
 	log_writer, err := NewServerLogWriter(sub_ctx, config_obj, flow_id)
 	if err != nil {
+		//nolint:govet
 		return nil, err
 	}
 
@@ -89,7 +105,6 @@ func NewCollectionContextManager(
 	self := &contextManager{
 		config_obj: config_obj,
 		context:    collection_context,
-		ctx:        ctx,
 		sub_ctx:    sub_ctx,
 		cancel:     cancel,
 		wg:         &sync.WaitGroup{},
@@ -100,7 +115,13 @@ func NewCollectionContextManager(
 		dirty:      true,
 	}
 
-	return self, nil
+	// Support cancellations
+	err = journal.WatchQueueWithCB(sub_ctx, config_obj, self.wg,
+		artifact_paths.CANCEL_TASK,
+		"ServerArtifactWorker",
+		self.Cancel)
+
+	return self, err
 }
 
 func (self *contextManager) ChargeRow() {
@@ -149,14 +170,11 @@ func (self *contextManager) GetQueryContext(
 		self.config_obj, utils.GetQueryName(query.Query))
 	base, _ := paths.SplitFullSourceName(artifact_name)
 
-	// Will be done when query is closed.
-	self.wg.Add(1)
 	result := &queryContext{
 		id:         utils.GetId(),
 		config_obj: self.config_obj,
 		session_id: self.session_id,
 		start:      utils.GetTime().Now(),
-		wg:         self.wg,
 		status: crypto_proto.VeloStatus{
 			// Initial state for all running queries - will be changed
 			// to either OK or GENERIC_ERROR when the query is done.
@@ -197,21 +215,27 @@ func (self *contextManager) GetContext() *flows_proto.ArtifactCollectorContext {
 // Starts a go routine which saves the context state so the GUI can
 // monitor progress.
 func (self *contextManager) StartRefresh(wg *sync.WaitGroup) {
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	defer wg.Done()
 
-		for {
-			select {
-			case <-self.sub_ctx.Done():
-				self.Save()
-				return
-
-			case <-time.After(utils.Jitter(time.Duration(10) * time.Second)):
-				self.Save()
+	for {
+		select {
+		case <-self.sub_ctx.Done():
+			err := self.Save()
+			if err != nil {
+				logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
+				logger.Error("<red>contextManager Save</> %v", err)
 			}
+			return
+
+		case <-time.After(utils.Jitter(time.Duration(10) * time.Second)):
+			err := self.Save()
+			if err != nil {
+				logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
+				logger.Error("<red>contextManager Save</> %v", err)
+			}
+
 		}
-	}()
+	}
 }
 
 func (self *contextManager) Load() error {
@@ -224,7 +248,7 @@ func (self *contextManager) Load() error {
 	}
 
 	details, err := launcher.GetFlowDetails(
-		self.ctx, self.config_obj, services.GetFlowOptions{},
+		self.sub_ctx, self.config_obj, services.GetFlowOptions{},
 		self.context.ClientId, self.context.SessionId)
 	if err != nil {
 		return err
@@ -246,7 +270,7 @@ func (self *contextManager) Save() error {
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	if !self.dirty {
+	if !self.dirty || self.cancelled {
 		return nil
 	}
 
@@ -256,23 +280,47 @@ func (self *contextManager) Save() error {
 	}
 
 	return launcher.Storage().WriteFlow(
-		self.ctx, // Write with parent context as query may have cancelled.
-		self.config_obj, context, utils.BackgroundWriter)
+		self.sub_ctx, // Write with parent context as query may have cancelled.
+		self.config_obj, context,
+
+		services.GetFlowOptions{
+			// Request was not modified, don't touch it.
+			Request: false,
+		},
+		utils.BackgroundWriter)
 }
 
-func (self *contextManager) Cancel(ctx context.Context, principal string) {
-	self.mu.Lock()
-	for _, query_ctx := range self.query_contexts {
-		query_ctx.UpdateStatus(func(s *crypto_proto.VeloStatus) {
-			s.Status = crypto_proto.VeloStatus_GENERIC_ERROR
-			s.ErrorMessage = fmt.Sprintf("Cancelled by %v", principal)
-		})
+// Watch for cancel messages and cancel processing.
+func (self *contextManager) Cancel(
+	ctx context.Context,
+	config_obj *config_proto.Config,
+	row *ordereddict.Dict) error {
+
+	client_id, _ := row.GetString("ClientId")
+	flow_id, _ := row.GetString("FlowId")
+	principal, _ := row.GetString("Principal")
+
+	if client_id != "server" || flow_id != self.session_id {
+		return nil
 	}
+
+	// Mark the collection as cancelled - we wont try to save it again.
+	self.mu.Lock()
+	self.cancelled = true
 	self.mu.Unlock()
 
-	self.maybeSendCompletionMessage(ctx)
-	self.cancel()
-	self.wg.Wait()
+	// Do this in the background not in the critical path of the
+	// journal handler.
+	go func() {
+		// First cancel all execution.
+		self.cancel()
+		self.wg.Wait()
+
+		// Now mark the flow as errored.
+		CancelFlow(ctx, config_obj, flow_id, principal)
+	}()
+
+	return nil
 }
 
 func (self *contextManager) Close(ctx context.Context) {
@@ -292,6 +340,10 @@ func (self *contextManager) maybeSendCompletionMessage(ctx context.Context) {
 
 	// Remember that we notified this already.
 	self.mu.Lock()
+	if self.cancelled {
+		self.mu.Unlock()
+		return
+	}
 	self.context.UserNotified = true
 	self.mu.Unlock()
 
@@ -302,33 +354,59 @@ func (self *contextManager) maybeSendCompletionMessage(ctx context.Context) {
 
 	// Write the context synchronously because listeners may be wait
 	// for the messages.
-	launcher.Storage().WriteFlow(
-		ctx, self.config_obj, flow_context, utils.SyncCompleter)
-
-	row := ordereddict.NewDict().
-		Set("Timestamp", utils.GetTime().Now().UTC().Unix()).
-		Set("Flow", flow_context).
-		Set("FlowId", self.session_id).
-		Set("ClientId", "server")
-
-	journal, err := services.GetJournal(self.config_obj)
+	err = launcher.Storage().WriteFlow(
+		ctx, self.config_obj, flow_context,
+		services.GetFlowOptions{
+			// Request was not modified, don't touch it.
+			Request: false,
+		},
+		func() {
+			// Make sure the flow completion event happens **after**
+			// the flow is written.
+			flows.SendFlowCompletion(ctx, self.config_obj, flow_context)
+		})
 	if err != nil {
-		return
+		logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
+		logger.Error("<red>maybeSendCompletionMessage WriteFlow</> %v", err)
 	}
-	journal.PushRowsToArtifactAsync(ctx, self.config_obj,
-		row, "System.Flow.Completion")
+
 }
 
-func (self *contextManager) RunQuery(
+// Run all the queries and wait for them to finish.
+func (self *contextManager) RunQueries(
+	request []*actions_proto.VQLCollectorArgs) (err error) {
+
+	// Run the query in a thread pool
+	pool := pond.NewPool(10, pond.WithContext(self.sub_ctx))
+
+	var tasks []pond.Task
+	for _, task := range request {
+		tasks = append(tasks, pool.SubmitErr(func() error {
+			return self.runQuery(task)
+		}))
+	}
+
+	// Return any of the err
+	for _, t := range tasks {
+		err1 := t.Wait()
+		if err == nil {
+			err = err1
+		}
+	}
+	return err
+}
+
+func (self *contextManager) runQuery(
 	arg *actions_proto.VQLCollectorArgs) (err error) {
+
+	// Will be done when query is closed.
+	self.wg.Add(1)
+	defer self.wg.Done()
 
 	names_with_response := make(map[string]bool)
 
 	query_context := self.GetQueryContext(arg)
 	defer query_context.Close()
-
-	sub_ctx, cancel := context.WithCancel(self.sub_ctx)
-	defer cancel()
 
 	// Set up the logger for writing query logs. Note this must be
 	// destroyed last since we need to be able to receive logs
@@ -345,9 +423,8 @@ func (self *contextManager) RunQuery(
 		timeout = time.Minute * 10
 	}
 
-	// Cancel the query after this deadline
-	started := utils.GetTime().Now()
-	deadline := time.After(timeout)
+	sub_ctx, cancel := context.WithTimeout(self.sub_ctx, timeout)
+	defer cancel()
 
 	// Server artifacts run with full access. In order to collect
 	// them in the first place we need COLLECT_SERVER permissions.
@@ -367,7 +444,8 @@ func (self *contextManager) RunQuery(
 		effective_principal = principal
 	}
 
-	flow_path_manager := paths.NewFlowPathManager("server", self.session_id)
+	flow_path_manager := paths.NewFlowPathManager(
+		constants.VELOCIRAPTOR_SERVER_CLIENT_ID, self.session_id)
 	scope := manager.BuildScope(services.ScopeBuilder{
 		Config: self.config_obj,
 
@@ -390,7 +468,7 @@ func (self *contextManager) RunQuery(
 		self.config_obj, utils.GetQueryName(arg.Query))
 	scope.SetContext(constants.SCOPE_QUERY_NAME, artifact_name)
 
-	if effective_principal == principal {
+	if utils.UsernamesEqual(effective_principal, principal) {
 		scope.Log("Running query %v on behalf of user %v", artifact_name, principal)
 	} else {
 		scope.Log("Running query %v on behalf of user %v with effective permissions for %v",
@@ -414,11 +492,22 @@ func (self *contextManager) RunQuery(
 
 	scope.Log("<green>Starting</> query %v execution.", artifact_name)
 
+	// Check for timeout
+	started := utils.GetTime().Now()
+	defer func() {
+		err := sub_ctx.Err()
+		if err != nil && errors.Is(err, context.DeadlineExceeded) {
+			scope.Log(
+				"ERROR:Query timed out after %v seconds",
+				utils.GetTime().Now().Unix()-started.Unix())
+		}
+	}()
+
 	rate := arg.OpsPerSecond
 	cpu_limit := arg.CpuLimit
 	iops_limit := arg.IopsLimit
 
-	throttler, closer := throttler.NewThrottler(self.ctx, scope, self.config_obj,
+	throttler, closer := throttler.NewThrottler(sub_ctx, scope, self.config_obj,
 		float64(rate), float64(cpu_limit), float64(iops_limit))
 
 	if arg.ProgressTimeout > 0 {
@@ -428,7 +517,11 @@ func (self *contextManager) RunQuery(
 		scope.Log("query: Installing a progress alarm for %v", duration)
 	}
 	scope.SetThrottler(throttler)
-	scope.AddDestructor(closer)
+	err = scope.AddDestructor(closer)
+	if err != nil {
+		closer()
+		return err
+	}
 
 	// All the queries will use the same scope. This allows one
 	// query to define functions for the next query in order.
@@ -449,7 +542,7 @@ func (self *contextManager) RunQuery(
 		if query.Name == "" {
 			// Drain the query but do not relay any data back. These
 			// are normally LET queries.
-			for _ = range vql.Eval(sub_ctx, scope) {
+			for range vql.Eval(sub_ctx, scope) {
 			}
 			query_log.Close()
 			continue
@@ -464,7 +557,8 @@ func (self *contextManager) RunQuery(
 		opts := vql_subsystem.EncOptsFromScope(scope)
 
 		artifact_path_manager := artifact_paths.NewArtifactPathManagerWithMode(
-			self.config_obj, "server", self.session_id, name, paths.MODE_SERVER)
+			self.config_obj, constants.VELOCIRAPTOR_SERVER_CLIENT_ID,
+			self.session_id, name, artifact_modes.MODE_SERVER)
 		file_store_factory := file_store.GetFileStore(self.config_obj)
 		rs_writer, err = result_sets.NewResultSetWriter(
 			file_store_factory, artifact_path_manager.Path(), opts,
@@ -483,22 +577,6 @@ func (self *contextManager) RunQuery(
 	process_query:
 		for {
 			select {
-
-			// Timed out! Cancel the query.
-			case <-deadline:
-				msg := fmt.Sprintf("ERROR:Query timed out after %v seconds",
-					utils.GetTime().Now().Unix()-started.Unix())
-				scope.Log(msg)
-
-				// Cancel the sub ctx but do not exit
-				// - we need to wait for the sub query
-				// to finish after cancelling so we
-				// can at least return any data it
-				// has.
-				cancel()
-
-				// Try again after a while to prevent spinning here.
-				deadline = time.After(time.Second)
 
 			// Read some data from the query
 			case row, ok := <-read_chan:
@@ -534,4 +612,61 @@ func (self *contextManager) Logger() LogWriter {
 		config_obj: self.config_obj,
 		writer:     self.log_writer.Copy(),
 	}
+}
+
+func CancelFlow(
+	ctx context.Context,
+	config_obj *config_proto.Config,
+	flow_id string, principal string) error {
+
+	// Cancel the flow record immediately because the minion in which
+	// the flow is running may actually be missing.
+	launcher, err := services.GetLauncher(config_obj)
+	if err != nil {
+		return err
+	}
+
+	collection_context, err := launcher.Storage().LoadCollectionContext(
+		ctx, config_obj, "server", flow_id, services.GetFlowOptions{
+			Request:   false,
+			Downloads: false,
+		})
+	if err != nil {
+		return err
+	}
+
+	// Only update collections that are still running.
+	if collection_context.State != flows_proto.ArtifactCollectorContext_RUNNING {
+		return nil
+	}
+
+	now := uint64(utils.GetTime().Now().UnixNano() / 1000)
+	for _, s := range collection_context.QueryStats {
+		s.Status = crypto_proto.VeloStatus_GENERIC_ERROR
+		s.ErrorMessage = fmt.Sprintf("Cancelled by %v", principal)
+		s.LastActive = now
+	}
+	collection_context.State = flows_proto.ArtifactCollectorContext_ERROR
+	collection_context.Status = fmt.Sprintf("Cancelled by %v", principal)
+
+	// Send notification if needed
+	if !collection_context.UserNotified {
+		flows.SendFlowCompletion(ctx, config_obj, collection_context)
+	}
+
+	err = launcher.Storage().WriteFlow(
+		ctx, config_obj, collection_context, services.GetFlowOptions{
+			Request:   false,
+			Downloads: false,
+		}, utils.SyncCompleter)
+	if err != nil {
+		return err
+	}
+
+	// Send notification if needed
+	if !collection_context.UserNotified {
+		flows.SendFlowCompletion(ctx, config_obj, collection_context)
+	}
+
+	return nil
 }

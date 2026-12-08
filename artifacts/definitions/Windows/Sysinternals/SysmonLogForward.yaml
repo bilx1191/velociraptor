@@ -1,10 +1,14 @@
 name: Windows.Sysinternals.SysmonLogForward
 description: |
-  A client side event forwarder to forward sysmon events to the server.
+  Reads Sysmon operational events from ETW and forwards them to the
+  server for analysis.
 
 type: CLIENT_EVENT
 
 precondition: SELECT OS From info() where OS = 'windows'
+
+required_permissions:
+  - EXECVE
 
 tools:
   - name: SysmonBinary

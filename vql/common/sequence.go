@@ -91,7 +91,7 @@ func (self _SequencePlugin) Call(ctx context.Context,
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("sequence", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "sequence", args)()
 
 		query_any, pres := args.Get("query")
 		if !pres {
@@ -157,10 +157,10 @@ func (self _SequencePlugin) Info(
 	scope vfilter.Scope,
 	type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name: "sequence",
-		Doc:  "Combines the output of many queries into an in memory fifo. After each row is received from any subquery runs the query specified in the 'query' parameter to retrieve rows from the memory SEQUENCE object.",
-
-		ArgType: type_map.AddType(scope, &_SequencePluginArgs{}),
+		Name:     "sequence",
+		Doc:      "Combines the output of many queries into an in memory fifo. After each row is received from any subquery runs the query specified in the 'query' parameter to retrieve rows from the memory SEQUENCE object.",
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		ArgType:  type_map.AddType(scope, &_SequencePluginArgs{}),
 	}
 }
 

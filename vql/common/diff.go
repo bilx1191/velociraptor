@@ -169,7 +169,7 @@ func (self _DiffPlugin) Call(ctx context.Context,
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("diff", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "diff", args)()
 
 		arg := &_DiffPluginArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -216,10 +216,10 @@ func (self _DiffPlugin) Info(
 	scope vfilter.Scope,
 	type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name: "diff",
-		Doc:  "Executes 'query' periodically and emit differences from the last query.",
-
-		ArgType: type_map.AddType(scope, &_DiffPluginArgs{}),
+		Name:     "diff",
+		Doc:      "Executes 'query' periodically and emit differences from the last query.",
+		Metadata: vql_subsystem.VQLMetadata().Event().Build(),
+		ArgType:  type_map.AddType(scope, &_DiffPluginArgs{}),
 	}
 }
 

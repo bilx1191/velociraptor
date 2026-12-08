@@ -31,7 +31,7 @@ There are several types of notebooks:
 To make it simpler to understand the different contexts where
 notebooks are created, we always create the initial notebook from a
 NOTEBOOK type artifact. When the notebook is created from other
-artifacts, the code below creates a psuedo NOTEBOOK artifact based on
+artifacts, the code below creates a pseudo NOTEBOOK artifact based on
 the other artifacts and adds it to a private repository.
 
 Notebooks are created by the GUI, when the GUI sends a
@@ -61,7 +61,7 @@ the GUI in future.
    and EndTime, client notebooks contain ClientId etc).
 
    The GUI may return the parameters to the server, in which case the
-   server creates the psuedo notebook artifact from this field.
+   server creates the pseudo notebook artifact from this field.
 
 */
 
@@ -70,14 +70,18 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Velocidex/ordereddict"
 	"google.golang.org/protobuf/proto"
 	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	artifacts_proto "www.velocidex.com/golang/velociraptor/artifacts/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/datastore"
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
+	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
 	"www.velocidex.com/golang/velociraptor/vql/acl_managers"
@@ -159,12 +163,13 @@ func (self *NotebookManager) CreateInitialNotebook(ctx context.Context,
 	return final_err
 }
 
-// Builds the psuedo notebook artifact based on the notebook request.
+// Builds the pseudo notebook artifact based on the notebook request.
 func CalculateNotebookArtifact(
 	ctx context.Context,
 	config_obj *config_proto.Config,
 	in *api_proto.NotebookMetadata) (
-	*artifacts_proto.Artifact, *api_proto.NotebookMetadata, error) {
+	res *artifacts_proto.Artifact,
+	md *api_proto.NotebookMetadata, ret_err error) {
 
 	out := proto.Clone(in).(*api_proto.NotebookMetadata)
 
@@ -195,12 +200,12 @@ func CalculateNotebookArtifact(
 		out.Artifacts = append(out.Artifacts, "Notebooks.Default")
 	}
 
-	// This is a psuedo artifact used to build the notebook.
-	res := &artifacts_proto.Artifact{
+	// This is a pseudo artifact used to build the notebook.
+	res = &artifacts_proto.Artifact{
 		Name: "PrivateNotebook",
 	}
 
-	// Check if the psuedo artifact is already cached.
+	// Check if the pseudo artifact is already cached.
 	db, err := datastore.GetDB(config_obj)
 	if err != nil {
 		return nil, nil, err
@@ -217,9 +222,15 @@ func CalculateNotebookArtifact(
 	}
 
 	// Cache it for next time.
-	defer db.SetSubject(config_obj, notebook_path_manager.Artifact(), res)
+	defer func() {
+		err1 := db.SetSubject(
+			config_obj, notebook_path_manager.Artifact(), res)
+		if err1 != nil && ret_err == nil {
+			ret_err = err1
+		}
+	}()
 
-	// Now build the psuedo artifact.
+	// Now build the pseudo artifact.
 	seen := make(map[string]bool)
 	seen_tools := make(map[string]bool)
 
@@ -234,7 +245,7 @@ func CalculateNotebookArtifact(
 		res.Export += artifact.Export
 
 		// Resolve any imports - expand their export directly into the
-		// psuedo artifact's export section because it will be
+		// pseudo artifact's export section because it will be
 		// compiled in a private repository, so wont be able to see
 		// the imported artifact definitions.
 		for _, imp := range artifact.Imports {
@@ -258,6 +269,9 @@ func CalculateNotebookArtifact(
 			res.Tools = append(res.Tools, t)
 		}
 
+		// Copy out column types
+		res.ColumnTypes = append(res.ColumnTypes, artifact.ColumnTypes...)
+
 		// Copy out all the parameters
 		for _, p := range artifact.Parameters {
 			_, pres := seen[p.Name]
@@ -268,31 +282,45 @@ func CalculateNotebookArtifact(
 			res.Parameters = append(res.Parameters, p)
 		}
 
-		for _, s := range artifact.Sources {
+		// If there are no sources in this artifact add a single fake
+		// source so we can do something.
+		sources := artifact.Sources
+		if len(sources) == 0 {
+			sources = append(sources, &artifacts_proto.ArtifactSource{})
+		}
+
+		for _, s := range sources {
 			new_source := &artifacts_proto.ArtifactSource{
 				Name: s.Name,
 			}
 			res.Sources = append(res.Sources, new_source)
 
-			source_name := artifact_name
-			if new_source.Name != "" {
-				source_name += "/" + new_source.Name
-			}
-
-			// If there are too many cells we add a placeholder to
-			// allow the user to calculate them on demand. Otherwise
-			// we may overwhelm the notebook workers.
-			output := ""
-			if idx > 4 {
-				output = fmt.Sprintf("<h3>%s</h3><br>Recalculate to View", source_name)
-			}
+			full_source_name := paths.FullArtifactName(artifact_name, new_source.Name)
 
 			custom_cells := false
-			for _, n := range s.Notebook {
+			// Tag custom cells with the artifact name and the source
+			for _, n_orig := range s.Notebook {
+				n := proto.Clone(n_orig).(*artifacts_proto.NotebookSourceCell)
 				new_source.Notebook = append(new_source.Notebook, n)
 				switch strings.ToLower(n.Type) {
-				case "vql", "md", "markdown":
+
+				// Artifacts may set a notebook cell to type "none" to
+				// declare a custom notebook which will not actually
+				// be used. This allows suppressing notebook cells for
+				// this source.
+				case "vql", "md", "markdown", "none":
+					n.Env = append(n.Env, &artifacts_proto.ArtifactEnv{
+						Key:   "ArtifactName",
+						Value: full_source_name,
+					})
 					custom_cells = true
+
+				case "vql_suggestion":
+					n.Env = append(n.Env, &artifacts_proto.ArtifactEnv{
+						Key:   "ArtifactName",
+						Value: full_source_name,
+					})
+
 				}
 			}
 
@@ -300,18 +328,18 @@ func CalculateNotebookArtifact(
 				// No notebook specified for this source, add a
 				// default.
 
-				default_limit := int64(50)
-				if config_obj.Defaults != nil &&
-					config_obj.Defaults.NotebookDefaultNewCellRows > 0 {
-					default_limit = config_obj.Defaults.NotebookDefaultNewCellRows
-				}
-
-				switch paths.ModeNameToMode(artifact.Type) {
-				case paths.MODE_CLIENT_EVENT, paths.MODE_SERVER_EVENT:
+				switch artifact_modes.ModeNameToMode(artifact.Type) {
+				case artifact_modes.MODE_CLIENT_EVENT,
+					artifact_modes.MODE_SERVER_EVENT:
 					new_source.Notebook = append(new_source.Notebook,
 						&artifacts_proto.NotebookSourceCell{
-							Type:   "vql",
-							Output: output,
+							Type: "vql",
+							Output: DefaultEventCellOutput(in, idx,
+								artifact_name, new_source.Name),
+							Env: []*artifacts_proto.ArtifactEnv{{
+								Key:   "ArtifactName",
+								Value: full_source_name,
+							}},
 							Template: fmt.Sprintf(`
 /*
 # Events from %v
@@ -321,35 +349,29 @@ From {{ Scope "StartTime" }} to {{ Scope "EndTime" }}
 
 SELECT timestamp(epoch=_ts) AS ServerTime, *
  FROM source(start_time=StartTime, end_time=EndTime, artifact=%q)
-LIMIT %v
-`, source_name, source_name, default_limit),
+`, full_source_name, full_source_name),
 						})
 
 				default:
 					new_source.Notebook = append(new_source.Notebook,
 						&artifacts_proto.NotebookSourceCell{
-							Type:   "vql",
-							Output: output,
+							Type: "vql",
+							Output: DefaultFlowCellOutput(in, idx,
+								artifact_name, new_source.Name),
+							Env: []*artifacts_proto.ArtifactEnv{{
+								Key:   "ArtifactName",
+								Value: full_source_name,
+							}},
 							Template: fmt.Sprintf(`
 /*
 # %v
 */
 SELECT * FROM source(artifact=%q)
-LIMIT 50
-`, source_name, source_name),
+`, full_source_name, full_source_name),
 						})
 				}
 			}
 		}
-	}
-
-	if len(out.Artifacts) > 0 {
-		res.Parameters = append(res.Parameters,
-			&artifacts_proto.ArtifactParameter{
-				Name:        "ArtifactName",
-				Description: "Name of the artifact this notebook came from.",
-				Default:     out.Artifacts[0],
-			})
 	}
 
 	// Add any custom variables.
@@ -482,7 +504,7 @@ LIMIT 1000
 			}}})
 	}
 
-	// Keep the psuedo artifact's parameters list in the notebook metadata.
+	// Keep the pseudo artifact's parameters list in the notebook metadata.
 	out.Parameters = res.Parameters
 
 	return res, out, nil
@@ -507,7 +529,10 @@ func populateDefaultSpecs(
 		}
 
 		flow_obj, err := launcher.GetFlowDetails(ctx, config_obj,
-			services.GetFlowOptions{}, client_id, flow_id)
+			services.GetFlowOptions{
+				// Get all the info
+				Request: true,
+			}, client_id, flow_id)
 		if err != nil {
 			return err
 		}
@@ -528,7 +553,10 @@ func populateDefaultSpecs(
 			return err
 		}
 
-		hunt_obj, ok := hunt_dispatcher.GetHunt(ctx, hunt_id)
+		hunt_obj, ok := hunt_dispatcher.GetHunt(ctx,
+			// Get the full request so we know the hunt parameters.
+			services.GetHuntOptions{Request: true},
+			hunt_id)
 		if !ok {
 			return fmt.Errorf("Hunt not found: %v: %w",
 				hunt_id, utils.NotFoundError)
@@ -557,7 +585,7 @@ func populateDefaultSpecs(
 	return nil
 }
 
-// Given the psuedo notebook artifact and the pre-populated request,
+// Given the pseudo notebook artifact and the pre-populated request,
 // calculate the specs required to launch the notebook artifact.
 func CalculateSpecs(
 	ctx context.Context,
@@ -573,7 +601,7 @@ func CalculateSpecs(
 		}
 	}
 
-	// The caller can set a Specs set OR set seperate env
+	// The caller can set a Specs set OR set separate env
 	seen := make(map[string]string)
 	for _, s := range in.Specs {
 		if s.Parameters != nil {
@@ -606,7 +634,7 @@ func CalculateSpecs(
 	return res, nil
 }
 
-// Compile the psuedo artifact into a set of requests that can be used
+// Compile the pseudo artifact into a set of requests that can be used
 // to recreate VQL state. These requests are added to the notebook
 // metadata.
 func updateNotebookRequests(
@@ -658,21 +686,35 @@ func updateNotebookRequests(
 		return err
 	}
 
+	ct_var := ordereddict.NewDict()
+	for _, ct := range artifact.ColumnTypes {
+		ct_var.Set(ct.Name, ct.Type)
+	}
+
+	for _, r := range in.Requests {
+		r.Env = append(r.Env, &actions_proto.VQLEnv{
+			Key:   "ColumnTypes",
+			Value: json.MustMarshalString(ct_var),
+		})
+
+		r.Query = append([]*actions_proto.VQLRequest{
+			{VQL: "LET ColumnTypes <= parse_json(data=ColumnTypes)"},
+		}, r.Query...)
+	}
+
 	return nil
 }
 
 // Get the initial cells from a notebook artifact. Each source should
 // contain a notebook clause.
 func getInitialCellsFromArtifacts(
-	ctx context.Context,
-	config_obj *config_proto.Config,
 	artifact *artifacts_proto.Artifact,
 	in *api_proto.NotebookMetadata) (
 	result []*api_proto.NotebookCellRequest, err error) {
 
 	for _, s := range artifact.Sources {
 		for _, n := range s.Notebook {
-			var env []*api_proto.Env
+			env := []*api_proto.Env{}
 
 			// Allow the notebook to specify env variables per
 			// source.
@@ -698,7 +740,7 @@ func getInitialCellsFromArtifacts(
 					Env:    env,
 
 					// Need to wait for all cells to calculate or
-					// we will overload the netowork workers if
+					// we will overload the network workers if
 					// there are too many.
 					Sync: true,
 				})
@@ -739,7 +781,7 @@ func getInitialCells(
 		return nil, nil, err
 	}
 
-	cells, err := getInitialCellsFromArtifacts(ctx, config_obj, psuedo_artifact, out)
+	cells, err := getInitialCellsFromArtifacts(psuedo_artifact, out)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -754,7 +796,7 @@ func getSpecFromEventArtifact(
 	config_obj *config_proto.Config,
 	artifact, client_id string) (res []*flows_proto.ArtifactSpec, err error) {
 
-	if client_id == "server" {
+	if client_id == constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
 		server_monitoring_service, err := services.GetServerEventManager(
 			config_obj)
 		if err != nil {

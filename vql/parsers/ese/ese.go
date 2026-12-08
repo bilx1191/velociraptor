@@ -28,7 +28,6 @@ import (
 	"www.velocidex.com/golang/velociraptor/accessors"
 	"www.velocidex.com/golang/velociraptor/acls"
 	utils "www.velocidex.com/golang/velociraptor/utils"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/velociraptor/vql/readers"
 	vfilter "www.velocidex.com/golang/vfilter"
@@ -55,9 +54,10 @@ type _SRUMLookupId struct{}
 
 func (self _SRUMLookupId) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "srum_lookup_id",
-		Doc:     "Lookup a SRUM id.",
-		ArgType: type_map.AddType(scope, &_SRUMLookupIdArgs{}),
+		Name:     "srum_lookup_id",
+		Doc:      "Lookup a SRUM id.",
+		ArgType:  type_map.AddType(scope, &_SRUMLookupIdArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -65,19 +65,13 @@ func (self _SRUMLookupId) Call(
 	ctx context.Context, scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("srum_lookup_id", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "srum_lookup_id", args)()
 	defer utils.RecoverVQL(scope)
 
 	arg := &_SRUMLookupIdArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
 	if err != nil {
 		scope.Log("srum_lookup_id: %v", err)
-		return &vfilter.Null{}
-	}
-
-	err = vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
-	if err != nil {
-		scope.Log("srum_lookup_id: %s", err)
 		return &vfilter.Null{}
 	}
 
@@ -90,22 +84,22 @@ func (self _SRUMLookupId) Call(
 		// Use a managed reader
 		reader, err := readers.NewAccessorReader(scope, arg.Accessor, arg.Filename, 10000)
 		if err != nil {
-			scope.Log("srum_lookup_id: Unable to open file %s: %v",
+			scope.Log("srum_lookup_id: NewAccessorReader: Unable to open file %s: %v",
 				arg.Filename, err)
 			return &vfilter.Null{}
 		}
 		defer reader.Close()
 
-		ese_ctx, err := parser.NewESEContext(reader)
+		ese_ctx, err := parser.NewESEContext(reader, reader.MaxSize())
 		if err != nil {
-			scope.Log("srum_lookup_id: Unable to open file %s: %v",
+			scope.Log("srum_lookup_id: NewESEContext: Unable to open file %s: %v",
 				arg.Filename, err)
 			return &vfilter.Null{}
 		}
 
 		catalog, err := parser.ReadCatalog(ese_ctx)
 		if err != nil {
-			scope.Log("srum_lookup_id: Unable to open file %s: %v",
+			scope.Log("srum_lookup_id: ReadCatalog: Unable to open file %s: %v",
 				arg.Filename, err)
 			return &vfilter.Null{}
 		}
@@ -185,7 +179,7 @@ func (self _ESEPlugin) Call(
 	go func() {
 		defer close(output_chan)
 		defer utils.RecoverVQL(scope)
-		defer vql_subsystem.RegisterMonitor("parse_ese", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "parse_ese", args)()
 
 		arg := &_ESEArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -198,12 +192,6 @@ func (self _ESEPlugin) Call(
 			arg.Accessor = "auto"
 		}
 
-		err = vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
-		if err != nil {
-			scope.Log("parse_ese: %s", err)
-			return
-		}
-
 		reader, err := readers.NewAccessorReader(scope, arg.Accessor, arg.Filename, 10000)
 		if err != nil {
 			scope.Log("parse_ese: %v", err)
@@ -211,7 +199,7 @@ func (self _ESEPlugin) Call(
 		}
 		defer reader.Close()
 
-		ese_ctx, err := parser.NewESEContext(reader)
+		ese_ctx, err := parser.NewESEContext(reader, reader.MaxSize())
 		if err != nil {
 			scope.Log("parse_ese: Unable to open file %s: %v",
 				arg.Filename, err)
@@ -238,8 +226,8 @@ func (self _ESEPlugin) Call(
 		}
 
 		if err != nil {
-			scope.Log("parse_ese: Unable to dump file %s: %v",
-				arg.Filename, err)
+			scope.Log("parse_ese: Unable to dump file %s (table %v): %v",
+				arg.Filename, arg.Table, err)
 			return
 		}
 	}()
@@ -252,7 +240,7 @@ func (self _ESEPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfi
 		Name:     "parse_ese",
 		Doc:      "Opens an ESE file and dump a table.",
 		ArgType:  type_map.AddType(scope, &_ESEArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
 	}
 }
 
@@ -271,7 +259,7 @@ func (self _ESECatalogPlugin) Call(
 	go func() {
 		defer close(output_chan)
 		defer utils.RecoverVQL(scope)
-		defer vql_subsystem.RegisterMonitor("parse_ese_catalog", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "parse_ese_catalog", args)()
 
 		arg := &_ESECatalogArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -284,20 +272,15 @@ func (self _ESECatalogPlugin) Call(
 			arg.Accessor = "auto"
 		}
 
-		err = vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
-		if err != nil {
-			scope.Log("parse_ese_catalog: %s", err)
-			return
-		}
-
-		reader, err := readers.NewAccessorReader(scope, arg.Accessor, arg.Filename, 10000)
+		reader, err := readers.NewAccessorReader(
+			scope, arg.Accessor, arg.Filename, 10000)
 		if err != nil {
 			scope.Log("parse_ese_catalog: %v", err)
 			return
 		}
 		defer reader.Close()
 
-		ese_ctx, err := parser.NewESEContext(reader)
+		ese_ctx, err := parser.NewESEContext(reader, reader.MaxSize())
 		if err != nil {
 			scope.Log("parse_ese_catalog: Unable to open file %s: %v",
 				arg.Filename, err)
@@ -311,16 +294,15 @@ func (self _ESECatalogPlugin) Call(
 			return
 		}
 
-		for _, name := range catalog.Tables.Keys() {
-			table_any, _ := catalog.Tables.Get(name)
-			table := table_any.(*parser.Table)
+		for _, i := range catalog.Tables.Items() {
+			table := i.Value.(*parser.Table)
 
 			for _, column := range table.Columns {
 				select {
 				case <-ctx.Done():
 					return
 				case output_chan <- ordereddict.NewDict().
-					Set("Table", name).
+					Set("Table", i.Key).
 					Set("Column", column.Name).
 					Set("Type", column.Type):
 				}
@@ -336,7 +318,7 @@ func (self _ESECatalogPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMa
 		Name:     "parse_ese_catalog",
 		Doc:      "Opens an ESE file and dump the schema.",
 		ArgType:  type_map.AddType(scope, &_ESECatalogArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
 	}
 }
 

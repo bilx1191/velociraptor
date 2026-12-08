@@ -23,13 +23,11 @@ import (
 	"strings"
 
 	"github.com/Velocidex/ordereddict"
-	"www.velocidex.com/golang/go-ntfs/parser"
 	ntfs "www.velocidex.com/golang/go-ntfs/parser"
 	"www.velocidex.com/golang/velociraptor/accessors"
 	"www.velocidex.com/golang/velociraptor/accessors/ntfs/readers"
 	"www.velocidex.com/golang/velociraptor/acls"
 	utils "www.velocidex.com/golang/velociraptor/utils"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	vql_readers "www.velocidex.com/golang/velociraptor/vql/readers"
 	vfilter "www.velocidex.com/golang/vfilter"
@@ -47,7 +45,7 @@ type NTFSFunctionArgs struct {
 }
 
 func (self *NTFSFunctionArgs) getNTFSContext(
-	scope vfilter.Scope) (ntfs_ctx *parser.NTFSContext, err error) {
+	scope vfilter.Scope) (ntfs_ctx *ntfs.NTFSContext, err error) {
 
 	// Normalize some other args
 	if self.Inode != "" {
@@ -96,9 +94,11 @@ type NTFSFunction struct{}
 
 func (self NTFSFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "parse_ntfs",
-		Doc:     "Parse specific inodes from an NTFS image file or the raw device.",
-		ArgType: type_map.AddType(scope, &NTFSFunctionArgs{}),
+		Name:     "parse_ntfs",
+		Doc:      "Parse specific inodes from an NTFS image file or the raw device.",
+		ArgType:  type_map.AddType(scope, &NTFSFunctionArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Version:  2,
 	}
 }
 
@@ -107,7 +107,7 @@ func (self NTFSFunction) Call(
 	args *ordereddict.Dict) vfilter.Any {
 
 	defer utils.RecoverVQL(scope)
-	defer vql_subsystem.RegisterMonitor("parse_ntfs", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "parse_ntfs", args)()
 
 	arg := &NTFSFunctionArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -173,20 +173,28 @@ func (self NTFSFunction) Call(
 		// file with the 'raw_ntfs' accessor.
 		if len(result.Hardlinks) > 0 {
 			ospath, _ = accessors.NewWindowsNTFSPath("")
-			ospath.SetPathSpec(&accessors.PathSpec{
+			err = ospath.SetPathSpec(&accessors.PathSpec{
 				DelegateAccessor: arg.Accessor,
 				DelegatePath:     arg.Filename.Path(),
 				Path:             result.Hardlinks[0],
 			})
+			if err != nil {
+				scope.Log("parse_ntfs: SetPathSpec %v", err)
+				return &vfilter.Null{}
+			}
 		}
 
 		// An MFT file was given, cant really open the file anyway.
 	} else if arg.MFTFilename != nil {
 		if len(result.Hardlinks) > 0 {
 			ospath, _ = accessors.NewWindowsNTFSPath("")
-			ospath.SetPathSpec(&accessors.PathSpec{
+			err = ospath.SetPathSpec(&accessors.PathSpec{
 				Path: result.Hardlinks[0],
 			})
+			if err != nil {
+				scope.Log("parse_ntfs: SetPathSpec %v", err)
+				return &vfilter.Null{}
+			}
 		}
 	}
 
@@ -215,18 +223,12 @@ func (self MFTScanPlugin) Call(
 	go func() {
 		defer close(output_chan)
 		defer utils.RecoverVQL(scope)
-		defer vql_subsystem.RegisterMonitor("parse_mft", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "parse_mft", args)()
 
 		arg := &MFTScanPluginArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
 		if err != nil {
 			scope.Log("parse_mft: %v", err)
-			return
-		}
-
-		err = vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
-		if err != nil {
-			scope.Log("parse_mft: %s", err)
 			return
 		}
 
@@ -276,8 +278,8 @@ func (self MFTScanPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *
 		Name:     "parse_mft",
 		Doc:      "Scan the $MFT from an NTFS volume.",
 		ArgType:  type_map.AddType(scope, &MFTScanPluginArgs{}),
-		Version:  2,
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Version:  3,
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
 	}
 }
 
@@ -292,7 +294,7 @@ func (self NTFSI30ScanPlugin) Call(
 	go func() {
 		defer close(output_chan)
 		defer utils.RecoverVQL(scope)
-		defer vql_subsystem.RegisterMonitor("parse_ntfs_i30", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "parse_ntfs_i30", args)()
 
 		arg := &NTFSFunctionArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -331,9 +333,11 @@ func (self NTFSI30ScanPlugin) Call(
 
 func (self NTFSI30ScanPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:    "parse_ntfs_i30",
-		Doc:     "Scan the $I30 stream from an NTFS MFT entry.",
-		ArgType: type_map.AddType(scope, &NTFSFunctionArgs{}),
+		Name:     "parse_ntfs_i30",
+		Doc:      "Scan the $I30 stream from an NTFS MFT entry.",
+		ArgType:  type_map.AddType(scope, &NTFSFunctionArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Version:  2,
 	}
 }
 
@@ -348,7 +352,7 @@ func (self NTFSRangesPlugin) Call(
 	go func() {
 		defer close(output_chan)
 		defer utils.RecoverVQL(scope)
-		defer vql_subsystem.RegisterMonitor("parse_ntfs_ranges", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "parse_ntfs_ranges", args)()
 
 		arg := &NTFSFunctionArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -394,7 +398,7 @@ func (self NTFSRangesPlugin) Call(
 			return
 		}
 
-		for _, rng := range parser.DebugRuns(reader, 0) {
+		for _, rng := range ntfs.DebugRuns(reader, 0) {
 			select {
 			case <-ctx.Done():
 				return
@@ -409,9 +413,11 @@ func (self NTFSRangesPlugin) Call(
 
 func (self NTFSRangesPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:    "parse_ntfs_ranges",
-		Doc:     "Show the run ranges for an NTFS stream.",
-		ArgType: type_map.AddType(scope, &NTFSFunctionArgs{}),
+		Name:     "parse_ntfs_ranges",
+		Doc:      "Show the run ranges for an NTFS stream.",
+		ArgType:  type_map.AddType(scope, &NTFSFunctionArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Version:  2,
 	}
 }
 
@@ -434,7 +440,7 @@ func getOSPathAndAccessor(device string) (*accessors.OSPath, string, error) {
 	// The device is the first component (e.g. \\.\C:) so make a
 	// new OSPath for it to be accessed using "ntfs".
 	filename, err = accessors.NewWindowsNTFSPath(filename.Components[0])
-	return filename, "ntfs", nil
+	return filename, "ntfs", err
 }
 
 func init() {

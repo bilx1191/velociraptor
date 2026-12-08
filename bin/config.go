@@ -25,15 +25,14 @@ import (
 	"os"
 	"strings"
 
-	"github.com/Velocidex/yaml/v2"
 	errors "github.com/go-errors/errors"
 	"software.sslmate.com/src/go-pkcs12"
-
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	"www.velocidex.com/golang/velociraptor/config"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/crypto"
 	crypto_utils "www.velocidex.com/golang/velociraptor/crypto/utils"
+	"www.velocidex.com/golang/velociraptor/grpc_client"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/services"
@@ -41,13 +40,14 @@ import (
 	"www.velocidex.com/golang/velociraptor/startup"
 	vsurvey "www.velocidex.com/golang/velociraptor/tools/survey"
 	"www.velocidex.com/golang/velociraptor/utils"
+	"www.velocidex.com/golang/velociraptor/utils/yaml"
 )
 
 var (
 	config_command = app.Command(
 		"config", "Manipulate the configuration.")
 
-	config_command_org = config_command.Flag(
+	org_id = app.Flag(
 		"org", "Org ID to show").String()
 
 	config_show_command = config_command.Command(
@@ -153,7 +153,7 @@ func doShowConfig() error {
 
 	config_obj.Services = services.GenericToolServices()
 
-	ctx, cancel := install_sig_handler()
+	ctx, cancel := Install_sig_handler()
 	defer cancel()
 
 	sm, err := startup.StartToolServices(ctx, config_obj)
@@ -162,7 +162,7 @@ func doShowConfig() error {
 	}
 	defer sm.Close()
 
-	config_obj, err = maybeGetOrgConfig(*config_command_org, config_obj)
+	config_obj, err = maybeGetOrgConfig(*org_id, config_obj)
 	if err != nil {
 		return err
 	}
@@ -239,10 +239,10 @@ func doRotateKeyConfig() error {
 	}
 
 	if *config_rotate_server_key_validity > 0 {
-		if config_obj.Defaults == nil {
-			config_obj.Defaults = &config_proto.Defaults{}
+		if config_obj.Security == nil {
+			config_obj.Security = &config_proto.Security{}
 		}
-		config_obj.Defaults.CertificateValidityDays = *config_rotate_server_key_validity
+		config_obj.Security.CertificateValidityDays = *config_rotate_server_key_validity
 	}
 
 	// Frontends must have a well known common name.
@@ -322,17 +322,6 @@ func doReissueServerKeys() error {
 	return nil
 }
 
-func getClientConfig(config_obj *config_proto.Config) *config_proto.Config {
-	// Copy only settings relevant to the client from the main
-	// config.
-	client_config := &config_proto.Config{
-		Version: config_obj.Version,
-		Client:  config_obj.Client,
-	}
-
-	return client_config
-}
-
 func doDumpClientConfig() error {
 	logging.DisableLogging()
 
@@ -342,7 +331,7 @@ func doDumpClientConfig() error {
 		return err
 	}
 
-	ctx, cancel := install_sig_handler()
+	ctx, cancel := Install_sig_handler()
 	defer cancel()
 
 	config_obj.Services = services.GenericToolServices()
@@ -352,12 +341,12 @@ func doDumpClientConfig() error {
 	}
 	defer sm.Close()
 
-	config_obj, err = maybeGetOrgConfig(*config_command_org, config_obj)
+	config_obj, err = maybeGetOrgConfig(*org_id, config_obj)
 	if err != nil {
 		return err
 	}
 
-	client_config := getClientConfig(config_obj)
+	client_config := config.StripClientConfig(config_obj)
 	res, err := yaml.Marshal(client_config)
 	if err != nil {
 		return fmt.Errorf("Unable to encode config: %w", err)
@@ -389,7 +378,7 @@ func doDumpApiClientConfig() error {
 
 	config_obj.Services = services.GenericToolServices()
 
-	ctx, cancel := install_sig_handler()
+	ctx, cancel := Install_sig_handler()
 	defer cancel()
 
 	sm, err := startup.StartToolServices(ctx, config_obj)
@@ -463,12 +452,10 @@ func doDumpApiClientConfig() error {
 
 	switch config_obj.API.BindScheme {
 	case "tcp":
-		hostname := config_obj.API.Hostname
-		if hostname == "" {
-			hostname = config_obj.API.BindAddress
-		}
+		hostname := grpc_client.GetAPIHostname(config_obj)
 		api_client_config.ApiConnectionString = fmt.Sprintf("%s:%v",
 			hostname, config_obj.API.BindPort)
+
 	case "unix":
 		api_client_config.ApiConnectionString = fmt.Sprintf("unix://%s",
 			config_obj.API.BindAddress)
@@ -493,26 +480,31 @@ func doDumpApiClientConfig() error {
 	}
 	fd.Close()
 
+	// Make sure the user actually exists.
+	user_manager := services.GetUserManager()
+	record, err := user_manager.GetUserWithHashes(ctx,
+		utils.GetSuperuserName(config_obj), *config_api_client_common_name)
+	if err != nil {
+		record = &api_proto.VelociraptorUser{
+			Name: *config_api_client_common_name,
+		}
+	}
+
+	// Update the user's fingerprint - this will revoke older certs.
+	record.CertificateFingerprint = bundle.Fingerprint()
+
+	// Need to ensure we have a user
+	err = user_manager.SetUser(ctx, record)
+	if err != nil {
+		return err
+	}
+
 	fmt.Printf("Creating API client file on %v.\n", *config_api_client_output)
 	if *config_api_add_roles != "" {
 		err = services.GrantRoles(config_obj, *config_api_client_common_name,
 			strings.Split(*config_api_add_roles, ","))
 		if err != nil {
 			return fmt.Errorf("Unable to set role ACL: %w", err)
-		}
-
-		// Make sure the user actually exists.
-		user_manager := services.GetUserManager()
-		_, err = user_manager.GetUser(ctx,
-			utils.GetSuperuserName(config_obj), *config_api_client_common_name)
-		if err != nil {
-			// Need to ensure we have a user
-			err := user_manager.SetUser(ctx, &api_proto.VelociraptorUser{
-				Name: *config_api_client_common_name,
-			})
-			if err != nil {
-				return err
-			}
 		}
 
 	} else {

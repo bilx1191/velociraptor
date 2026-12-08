@@ -12,6 +12,7 @@ import "google/protobuf/empty.proto";
 import "artifacts.proto";
 import "clients.proto";
 import "datastore.proto";
+import "docs.proto";
 import "health.proto";
 import "hunts.proto";
 import "flows.proto";
@@ -24,6 +25,7 @@ import "vfs_api.proto";
 import "scheduler.proto";
 import "secrets.proto";
 import "timeline_api.proto";
+import "lsp.proto";
 
 package proto;
 
@@ -54,16 +56,6 @@ message VFSRefreshDirectoryRequest {
             description: "Depth of directory refresh",
         }];
 }
-
-message VFSFileBuffer {
-    string client_id = 1;
-    uint64 offset = 3;
-    uint32 length = 4;
-    bytes data = 5;
-    repeated string components = 6;
-    string org_id = 7;
-}
-
 
 message NotificationRequest {
     string client_id = 1;
@@ -105,6 +97,11 @@ message PushEventRequest {
     // If false we do not write but just broadcast to all
     // listeners. But if true we also write to the local filestore.
     bool write = 7;
+
+    // The username source for the event. This can only be set by the
+    // minion as a trusted impersonation. Other callers will have this
+    // set to their real username.
+    string username = 8;
 }
 
 
@@ -352,6 +349,13 @@ service API {
         };
     }
 
+    rpc ResumeFlow(ApiFlowRequest) returns (google.protobuf.Empty) {
+        option (google.api.http) = {
+            post: "/api/v1/ResumeFlow",
+            body: "*"
+        };
+    }
+
     rpc GetFlowDetails(ApiFlowRequest) returns (FlowDetails) {
         option (google.api.http) = {
             get: "/api/v1/GetFlowDetails",
@@ -392,7 +396,7 @@ service API {
         };
     }
 
-    rpc SetArtifactFile(SetArtifactRequest) returns (APIResponse) {
+    rpc SetArtifactFile(SetArtifactRequest) returns (SetArtifactResponse) {
         option (google.api.http) = {
             post: "/api/v1/SetArtifactFile",
             body: "*",
@@ -403,6 +407,13 @@ service API {
         option (google.api.http) = {
             post: "/api/v1/LoadArtifactPack",
             body: "*",
+        };
+    }
+
+    // Documentation
+    rpc SearchDocs(DocSearchRequest) returns (DocSearchResponses) {
+        option (google.api.http) = {
+            get: "/api/v1/SearchDocs",
         };
     }
 
@@ -570,20 +581,6 @@ service API {
     }
 
     // Secret management
-    rpc DefineSecret(SecretDefinition) returns (google.protobuf.Empty) {
-        option (google.api.http) = {
-            post: "/api/v1/DefineSecret",
-            body: "*",
-        };
-    }
-
-    rpc DeleteSecretDefinition(SecretDefinition) returns (google.protobuf.Empty) {
-        option (google.api.http) = {
-            post: "/api/v1/DeleteSecretDefinition",
-            body: "*",
-        };
-    }
-
     rpc GetSecretDefinitions(google.protobuf.Empty) returns (SecretDefinitionList) {
         option (google.api.http) = {
             get: "/api/v1/GetSecretDefinitions",
@@ -640,6 +637,16 @@ service API {
     rpc DeleteSubject(DataRequest) returns (google.protobuf.Empty) {}
     rpc ListChildren(DataRequest) returns (ListChildrenResponse) {}
 
-    // Health check protocol as in https://github.com/grpc/grpc/blob/master/doc/health-checking.md
+    // Remote File store access.
+    rpc FSWriteBuffer(VFSFileBuffer) returns (FSWriteBufferResponse) {}
+    rpc FSStat(DataRequest) returns (FSFileInfo) {}
+    rpc FSReadDir(DataRequest) returns (FSReadDirResponse){}
+    rpc FSDelete(DataRequest) returns (DataRequest){}
+
+    // Health check protocol as in
+    // https://github.com/grpc/grpc/blob/master/doc/health-checking.md
     rpc Check(HealthCheckRequest) returns (HealthCheckResponse);
+
+    // LSP only accessible over the API
+    rpc LSP(LSPRequest) returns (LSPResponse);
 }

@@ -25,6 +25,15 @@ message HuntOsCondition {
     OS os = 1;
 }
 
+message HuntMetadataCondition {
+    string key = 1;
+
+    // A case insensitive regular expression. A client that does not
+    // have the key is matched as if the value was empty.
+    string regex = 2;
+}
+
+// A client must satisfy every condition that is set.
 message HuntCondition {
     option (semantic) = {
         description: "The condition to match hosts for this hunt.",
@@ -32,15 +41,27 @@ message HuntCondition {
 
     HuntLabelCondition excluded_labels = 4;
 
-    oneof union_field {
-        HuntLabelCondition labels = 2 [(sem_type) = {
-                friendly_name: "Match by label",
-            }];
+    // The client must have at least one of these labels.
+    HuntLabelCondition labels = 2 [(sem_type) = {
+            friendly_name: "Match by label",
+        }];
 
-        HuntOsCondition os = 3 [(sem_type) = {
-                friendly_name: "Operating System",
-            }];
-    }
+    HuntOsCondition os = 3 [(sem_type) = {
+            friendly_name: "Operating System",
+        }];
+
+    // A case insensitive regular expression matched against the
+    // hostname and the FQDN of the client.
+    string hostname_regex = 5 [(sem_type) = {
+            friendly_name: "Hostname",
+        }];
+
+    // Each entry must match the client's metadata. Only the keys in
+    // Defaults.indexed_client_metadata can be used because the
+    // others are not in the client record.
+    repeated HuntMetadataCondition metadata = 6 [(sem_type) = {
+            friendly_name: "Client Metadata",
+        }];
 }
 
 
@@ -65,12 +86,21 @@ message HuntStats {
             friendly_name: "Total Clients with Errors",
         }];
 
+    uint64 total_uploaded_bytes = 18;
+    uint64 total_collected_rows = 19;
+    uint64 total_finished_clients = 20;
+
     bool stopped = 1 [(sem_type) = {
             description: "If this is set then the hunt is stopped. This field "
             "is manipulated by the hunt manager."
         }];
 
     AvailableDownloads available_downloads = 2;
+
+    // The last time the client table was scanned. This is used
+    // internally for a quick comparison when refreshing the hunt
+    // stats.
+    int64 last_client_table_scan = 17;
 }
 
 
@@ -177,6 +207,7 @@ message ListHuntsResponse {
 message GetHuntRequest {
     string hunt_id = 1;
     bool include_request = 2;
+    bool include_truncated_request = 3;
 }
 
 message GetHuntResultsRequest {
@@ -208,6 +239,9 @@ message HuntMutation {
 
     // The user who is initiating the mutation.
     string user = 9;
+
+    // This performs a scan across the hunt and updates the stats.
+    bool recalculate = 10;
 }
 
 message HuntTags {

@@ -21,16 +21,15 @@ package server
 import (
 	"context"
 	"errors"
-	"fmt"
 	"runtime"
 	"sync"
 	"time"
 
 	"github.com/juju/ratelimit"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
-	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/crypto"
 	crypto_proto "www.velocidex.com/golang/velociraptor/crypto/proto"
 	crypto_server "www.velocidex.com/golang/velociraptor/crypto/server"
@@ -39,6 +38,13 @@ import (
 	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
+)
+
+var (
+	concurrencyControl = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "client_comms_concurrency",
+		Help: "The total number of currently executing client receive operations",
+	})
 )
 
 const (
@@ -55,7 +61,6 @@ type Server struct {
 	// Limit concurrency for processing messages.
 	mu                  sync.Mutex
 	concurrency         *utils.Concurrency
-	reader_concurrency  *utils.Concurrency
 	concurrency_timeout time.Duration
 	throttler           *utils.Throttler
 
@@ -70,13 +75,6 @@ func (self *Server) Concurrency() *utils.Concurrency {
 	defer self.mu.Unlock()
 
 	return self.concurrency
-}
-
-func (self *Server) ReaderConcurrency() *utils.Concurrency {
-	self.mu.Lock()
-	defer self.mu.Unlock()
-
-	return self.reader_concurrency
 }
 
 func (self *Server) Close() {
@@ -98,7 +96,7 @@ func NewServer(ctx context.Context,
 		return nil, err
 	}
 
-	// This number mainly affects memory use during large tranfers
+	// This number mainly affects memory use during large transfers
 	// as it controls the number of concurrent clients that may be
 	// transferring data (each will use some memory to
 	// buffer). This should not be too large relative to the
@@ -122,9 +120,7 @@ func NewServer(ctx context.Context,
 
 	result.concurrency = utils.NewConcurrencyControl(
 		int(concurrency), result.concurrency_timeout)
-
-	result.reader_concurrency = utils.NewConcurrencyControl(
-		int(100), result.concurrency_timeout)
+	result.concurrency.SetGauge(concurrencyControl)
 
 	if config_obj.Frontend.Resources.ConnectionsPerSecond > 0 {
 		result.logger.Info("Throttling connections to %v QPS",
@@ -162,7 +158,7 @@ func (self *Server) ProcessSingleUnauthenticatedMessage(
 
 		err = enroll(ctx, config_obj, self, message.CSR)
 		if err != nil {
-			self.logger.Error(fmt.Sprintf("Enrol Error: %s", err))
+			self.logger.Error("Enrol Error: %s", err)
 		}
 		return err
 	}
@@ -176,27 +172,6 @@ func (self *Server) ProcessUnauthenticatedMessages(
 
 	return message_info.IterateJobs(ctx, config_obj,
 		self.ProcessSingleUnauthenticatedMessage)
-}
-
-func (self *Server) DecryptForReader(ctx context.Context, request []byte) (
-	*crypto.MessageInfo, error) {
-
-	// Keep track of the average time the request spends
-	// waiting for a concurrency slot. If this time is too
-	// long it means concurrency may need to be increased.
-	timer := prometheus.NewTimer(prometheus.ObserverFunc(func(v float64) {
-		concurrencyWaitHistorgram.Observe(v)
-	}))
-
-	cancel, err := self.ReaderConcurrency().StartConcurrencyControl(ctx)
-	if err != nil {
-		timeoutCounter.Inc()
-		return nil, errors.New("Timeout")
-	}
-	defer cancel()
-	timer.ObserveDuration()
-
-	return self.Decrypt(ctx, request)
 }
 
 func (self *Server) Decrypt(ctx context.Context, request []byte) (
@@ -240,21 +215,12 @@ func (self *Server) Process(
 		return nil, 0, err
 	}
 
-	// Older clients
-	if message_info.Version < constants.CLIENT_API_VERSION_0_6_8 {
-		runner := flows.NewLegacyFlowRunner(config_obj)
-		defer runner.Close(ctx)
+	// Newer clients maintain flow state on the client so need a
+	// much cheaper flow runner.
+	runner := flows.NewFlowRunner(ctx, config_obj)
+	defer runner.Close(ctx)
 
-		err = runner.ProcessMessages(ctx, message_info)
-	} else {
-
-		// Newer clients maintain flow state on the client so need a
-		// much cheaper flow runner.
-		runner := flows.NewFlowRunner(ctx, config_obj)
-		defer runner.Close(ctx)
-
-		err = runner.ProcessMessages(ctx, message_info)
-	}
+	err = runner.ProcessMessages(ctx, message_info)
 
 	if err != nil {
 		return nil, 0, err
@@ -277,7 +243,7 @@ func (self *Server) Process(
 		// outstanding. Eventually the real client info will be
 		// properly updated.
 		err = client_info_manager.Set(ctx, &services.ClientInfo{
-			actions_proto.ClientInfo{
+			ClientInfo: &actions_proto.ClientInfo{
 				ClientId:  message_info.Source,
 				Ping:      uint64(utils.Now().UnixNano() / 1000),
 				IpAddress: message_info.RemoteAddr,

@@ -76,6 +76,7 @@ func SetPolicy(
 	return acl_manager.SetPolicy(config_obj, principal, acl_obj)
 }
 
+// Check the user against **all** of the permissions
 func CheckAccess(
 	config_obj *config_proto.Config,
 	principal string,
@@ -99,10 +100,8 @@ func CheckAccessWithToken(
 
 	// Requested permission
 	switch permission {
-	case acls.ALL_QUERY:
-		return token.AllQuery, nil
 
-	case acls.ANY_QUERY:
+	case acls.API_QUERY:
 		return token.AnyQuery, nil
 
 	case acls.PUBLISH:
@@ -156,6 +155,9 @@ func CheckAccessWithToken(
 
 	case acls.FILESYSTEM_READ:
 		return token.FilesystemRead, nil
+
+	case acls.NETWORK:
+		return token.Network, nil
 
 	case acls.FILESYSTEM_WRITE:
 		return token.FilesystemWrite, nil

@@ -10,7 +10,7 @@ string which may contain arbitrary bytes - including path separators.
 Ultimately these paths need to be encoded into a filesystem backend
 which has many rules about the types of characters allowed on them. We
 therefore need to apply conversions to make the general path fit in
-the fileystem backend restrictions - this process is called
+the filesystem backend restrictions - this process is called
 Sanitization.
 
 For example consider a path like: ["a", "b/c"]
@@ -86,6 +86,9 @@ const (
 	PATH_TYPE_FILESTORE_DOWNLOAD_ZIP
 	PATH_TYPE_FILESTORE_DOWNLOAD_REPORT
 
+	// Used to write chunk files
+	PATH_TYPE_FILESTORE_CHUNK_INDEX
+
 	// TMP files
 	PATH_TYPE_FILESTORE_TMP
 	PATH_TYPE_FILESTORE_CSV
@@ -100,9 +103,15 @@ const (
 	PATH_TYPE_FILESTORE_DB
 	PATH_TYPE_FILESTORE_DB_JSON
 
+	PATH_TYPE_FILESTORE_DIRECTORY
+
 	// Arbitrary extensions.
 	PATH_TYPE_FILESTORE_ANY
 )
+
+func (self PathType) IsDatastoreType() bool {
+	return self <= PATH_TYPE_DATASTORE_UNKNOWN
+}
 
 func (self PathType) String() string {
 	switch self {
@@ -133,6 +142,9 @@ func (self PathType) String() string {
 	case PATH_TYPE_FILESTORE_DOWNLOAD_ZIP:
 		return "PATH_TYPE_FILESTORE_DOWNLOAD_ZIP"
 
+	case PATH_TYPE_FILESTORE_CHUNK_INDEX:
+		return "PATH_TYPE_FILESTORE_CHUNK_INDEX"
+
 	case PATH_TYPE_FILESTORE_DOWNLOAD_REPORT:
 		return "PATH_TYPE_FILESTORE_DOWNLOAD_REPORT"
 
@@ -149,6 +161,9 @@ func (self PathType) String() string {
 
 	case PATH_TYPE_FILESTORE_DB_JSON:
 		return "PATH_TYPE_FILESTORE_DB_JSON"
+
+	case PATH_TYPE_FILESTORE_DIRECTORY:
+		return "PATH_TYPE_FILESTORE_DIRECTORY"
 
 	case PATH_TYPE_FILESTORE_ANY:
 		return "PATH_TYPE_FILESTORE_ANY"

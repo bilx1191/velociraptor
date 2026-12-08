@@ -21,7 +21,7 @@
 // used for storing local metadata and uses no locking:
 
 // Object IO is considered atomic - there are no locks. This can
-// result in races for contentended objects but the Velociraptor
+// result in races for contended objects but the Velociraptor
 // design avoids file contention at all times.
 
 // Files can be written as protobuf encoding (this is the old
@@ -34,8 +34,6 @@ package datastore
 
 import (
 	"fmt"
-	"io"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"sort"
@@ -56,8 +54,9 @@ var (
 	file_based_imp = &FileBaseDataStore{}
 
 	datastoreNotConfiguredError = errors.New("Datastore not configured")
-	invalidFileError            = errors.New("Invalid file error")
-	insufficientDiskSpace       = errors.New("Insufficient disk space!")
+	invalidFileError            = utils.Wrap(
+		utils.NotFoundError, "Invalid file error")
+	insufficientDiskSpace = errors.New("Insufficient disk space!")
 )
 
 const (
@@ -86,7 +85,7 @@ func (self *FileBaseDataStore) GetSubject(
 	serialized_content, err := readContentFromFile(self, config_obj, urn)
 	if err != nil {
 		return fmt.Errorf("While opening %v: %w", urn.AsClientPath(),
-			os.ErrNotExist)
+			utils.NotFoundError)
 	}
 
 	if len(serialized_content) == 0 {
@@ -94,7 +93,8 @@ func (self *FileBaseDataStore) GetSubject(
 		// characters. If the file is empty something went wrong -
 		// usually this is because the disk was full.
 		if urn.Type() == api.PATH_TYPE_DATASTORE_JSON {
-			return invalidFileError
+			return fmt.Errorf("While accessing %v: %w",
+				urn.AsClientPath(), invalidFileError)
 		}
 		return nil
 	}
@@ -108,13 +108,13 @@ func (self *FileBaseDataStore) GetSubject(
 
 	if err != nil {
 		return fmt.Errorf("While opening %v: %w",
-			urn.AsClientPath(), os.ErrNotExist)
+			urn.AsClientPath(), utils.NotFoundError)
 	}
 	return nil
 }
 
 func (self *FileBaseDataStore) Debug(config_obj *config_proto.Config) {
-	filepath.Walk(config_obj.Datastore.Location,
+	_ = filepath.Walk(config_obj.Datastore.Location,
 		func(path string, info os.FileInfo, err error) error {
 			fmt.Printf("%v -> %v %v\n", path, info.Size(), info.Mode())
 			return nil
@@ -166,6 +166,23 @@ func (self *FileBaseDataStore) SetSubjectWithCompletion(
 	}
 
 	return writeContentToFile(self, config_obj, urn, serialized_content)
+}
+
+func (self *FileBaseDataStore) Stat(config_obj *config_proto.Config,
+	urn api.DSPathSpec) (api.FileInfo, error) {
+
+	filename := AsDatastoreFilename(self, config_obj, urn)
+	err := checkPath(filename)
+	if err != nil {
+		return nil, err
+	}
+
+	stat, err := os.Lstat(filename)
+	if err != nil {
+		return nil, err
+	}
+
+	return api.NewFileInfoAdapter(stat, urn.AsFilestorePath(), nil), nil
 }
 
 func (self *FileBaseDataStore) DeleteSubjectWithCompletion(
@@ -308,9 +325,22 @@ func writeContentToFile(
 		return datastoreNotConfiguredError
 	}
 
-	filename := AsDatastoreFilename(db, config_obj, urn)
+	max_size := uint64(constants.MAX_DATASTORE_OBJECTS)
+	if config_obj.Datastore.MaxObjectSize > 0 {
+		max_size = config_obj.Datastore.MaxObjectSize
+	}
 
-	// Truncate the file immediately so we dont need to make a seocnd
+	if uint64(len(data)) > max_size {
+		return utils.Wrap(utils.MemoryError, "Datastore object exceeded")
+	}
+
+	filename := AsDatastoreFilename(db, config_obj, urn)
+	err := checkPath(filename)
+	if err != nil {
+		return err
+	}
+
+	// Truncate the file immediately so we don't need to make a second
 	// syscall. Empirically on Linux, a truncate call always works,
 	// even if there is no available disk space to accommodate the
 	// required file size. This means we can not avoid file corruption
@@ -353,12 +383,17 @@ func readContentFromFile(
 		return nil, datastoreNotConfiguredError
 	}
 
-	file, err := os.Open(AsDatastoreFilename(db, config_obj, urn))
+	filename := AsDatastoreFilename(db, config_obj, urn)
+	err := checkPath(filename)
+	if err != nil {
+		return nil, err
+	}
+
+	file, err := os.Open(filename)
 	if err == nil {
 		defer file.Close()
 
-		result, err := ioutil.ReadAll(
-			io.LimitReader(file, constants.MAX_MEMORY))
+		result, err := utils.ReadAllWithLimit(file, constants.MAX_MEMORY)
 		if err != nil {
 			return nil, errors.Wrap(err, 0)
 		}
@@ -377,8 +412,7 @@ func readContentFromFile(
 		if err == nil {
 			defer file.Close()
 
-			result, err := ioutil.ReadAll(
-				io.LimitReader(file, constants.MAX_MEMORY))
+			result, err := utils.ReadAllWithLimit(file, constants.MAX_MEMORY)
 			if err != nil {
 				return nil, errors.Wrap(err, 0)
 			}
@@ -394,20 +428,16 @@ func Trace(
 	config_obj *config_proto.Config,
 	name string, filename api.DSPathSpec) {
 
-	return
-
-	fmt.Printf("Trace FileBaseDataStore: %v: %v\n", name,
-		AsDatastoreFilename(db, config_obj, filename))
+	//fmt.Printf("Trace FileBaseDataStore: %v: %v\n", name,
+	//	AsDatastoreFilename(db, config_obj, filename))
 }
 
 func TraceDirectory(
 	db DataStore, config_obj *config_proto.Config,
 	name string, filename api.DSPathSpec) {
 
-	return
-
-	fmt.Printf("Trace FileBaseDataStore: %v: %v\n", name,
-		AsDatastoreDirectory(db, config_obj, filename))
+	//fmt.Printf("Trace FileBaseDataStore: %v: %v\n", name,
+	//	AsDatastoreDirectory(db, config_obj, filename))
 }
 
 // Support RawDataStore interface
@@ -447,4 +477,14 @@ func (self *FileBaseDataStore) SetBuffer(
 		completion()
 	}
 	return err
+}
+
+// Check for directory traversal sequences. These should never happen
+// but we have a second layer of defense here.
+func checkPath(path string) error {
+	if strings.Contains(path, "/../") {
+		return utils.Wrap(utils.InvalidArgError, "Directory traversal not supported")
+	}
+
+	return nil
 }

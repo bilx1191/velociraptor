@@ -6,6 +6,7 @@ import './paged-table.css';
 
 import {CancelToken} from 'axios';
 
+import { HotKeys } from "react-hotkeys";
 import React, { Component } from 'react';
 import PropTypes from 'prop-types';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
@@ -21,7 +22,9 @@ import Dropdown from 'react-bootstrap/Dropdown';
 import StackDialog from './stack.jsx';
 import ColumnResizer from "./column-resizer.jsx";
 import InputGroup from 'react-bootstrap/InputGroup';
-
+import { serializeJSON } from '../utils/json_parse.jsx';
+import { Link }  from "react-router-dom";
+import {getItem, setItem, schema} from '../core/storage.jsx';
 
 import T from '../i8n/i8n.jsx';
 import UserConfig from '../core/user.jsx';
@@ -32,12 +35,21 @@ import {
     PrepareData,
 } from './table.jsx';
 
+let guid = 1;
+
+const getID = ()=>{
+    guid++;
+    return "ID" + guid;
+}
+
 
 export class ColumnFilter extends Component {
     static propTypes = {
         column:  PropTypes.string,
+        table_id: PropTypes.string,
         transform: PropTypes.object,
         setTransform: PropTypes.func,
+        text: PropTypes.string,
     }
 
     state = {
@@ -53,6 +65,11 @@ export class ColumnFilter extends Component {
         if (!_.isEqual(prevProps.transform, this.props.transform)) {
             this.updateFiltersFromTransform();
         }
+    }
+
+    // The GUID should be unique for this column and table.
+    guid = ()=>{
+        return this.props.table_id + this.props.column;
     }
 
     updateFiltersFromTransform = () => {
@@ -88,60 +105,61 @@ export class ColumnFilter extends Component {
 
     render() {
         let classname = "hidden-edit";
-
+        let tooltip = T("Filter");
         if(this.state.edit_visible) {
-            return (
-                <ToolTip tooltip={this.props.column}>
-                  <Form
-                    onSubmit={e=>{
-                        e.preventDefault();
-                        this.submitSearch();
-                        return false;
-                    }}>
-                    <InputGroup className="mb-3">
-                      <Button
-                        size="sm"
-                        type="button"
-                        variant="default"
-                        className="visible"
-                        onClick={this.submitSearch}>
-                        <FontAwesomeIcon icon="filter"/>
-                      </Button>
-                      <Form.Control
-                        as="input"
-                        placeholder={T("Regex Filter")}
-                        spellCheck="false"
-                        className="visible"
-                        value={this.state.edit_filter}
-                        onChange={e=> {
-                          this.setState({edit_filter: e.currentTarget.value});
-                      }}/>
-                    </InputGroup>
-                  </Form>
-                </ToolTip>
-            );
+            tooltip = this.props.column;
+            classname = "visible";
         }
-
         return (
-            <ToolTip tooltip={T("Filter")}>
+            <ToolTip tooltip={tooltip}>
                 <Form
                   onSubmit={e=>{
                       e.preventDefault();
+                      e.stopPropagation();
+
+                      if(this.state.edit_visible) {
+                          this.submitSearch();
+                      }
                       return false;
                   }}>
+                  <InputGroup className="mb-3">
                   <Button
                     size="sm"
                     type="button"
                     variant="outline-dark"
                     className={classname}
                     onClick={()=>{
+                        if (this.state.edit_visible) {
+                            this.submitSearch();
+                            return;
+                        }
+
+                        // Set the focus on the element outside the react loop.
+                        window.setTimeout(()=>{
+                            const el = document.getElementById(this.guid());
+                            if (el) {
+                                el.focus();
+                            }}, 0);
+
                         this.setState({
                             edit_visible: true,
                         });
                         this.props.setTransform({editing: this.props.column});
                     }}>
+                    { this.props.text || "" }
                     <FontAwesomeIcon icon="filter"/>
                   </Button>
+                    <Form.Control
+                        as="input"
+                        id={this.guid()}
+                        placeholder={T("Regex Filter")}
+                        spellCheck="false"
+                        className={classname}
+                        value={this.state.edit_filter}
+                        onChange={e=> {
+                          this.setState({edit_filter: e.currentTarget.value});
+                      }}/>
+                    </InputGroup>
                 </Form>
               </ToolTip>
             );
@@ -309,7 +327,8 @@ export class TablePaginationControl extends React.Component {
         // The current cursor points beyond the end of the table, seek
         // to the last page. This can happen if the table suddenly
         // shrinks.
-        if (this.props.start_row > this.props.total_size) {
+        if (this.props.total_size >= 0 &&
+            this.props.start_row > this.props.total_size) {
             let last_page = this.getLastPage();
             let last_row = last_page * this.props.page_size;
             if(last_row !== this.props.start_row) {
@@ -389,7 +408,8 @@ export class TablePaginationControl extends React.Component {
                                variant="default"
                                key={i}
                                active={i === current_page}
-                               onClick={ () => this.props.onRowChange(row_offset)} >
+                               onClick={ () => this.props.onRowChange(
+                                   row_offset)} >
                   { row_offset }
                 </Dropdown.Item>);
         };
@@ -406,7 +426,7 @@ export class TablePaginationControl extends React.Component {
         });
 
         return (
-            <>
+            <ButtonGroup>
               <Button variant="default" className="goto-start"
                       disabled={current_page===0}
                       onClick={()=>this.props.onRowChange(0)}>
@@ -490,7 +510,7 @@ export class TablePaginationControl extends React.Component {
                   </Dropdown.Menu>
                 </Dropdown>
               </ToolTip>
-            </>
+            </ButtonGroup>
         );
     }
 }
@@ -505,6 +525,9 @@ class VeloPagedTable extends Component {
 
         // A dict containing renderers for each column.
         renderers: PropTypes.object,
+
+        // An alternative to renderers - resolved using getFormatter()
+        formatters: PropTypes.object,
 
         // A unique name we use to identify this table. We use this
         // name to save column preferences in the application user
@@ -547,6 +570,7 @@ class VeloPagedTable extends Component {
         selectRow: PropTypes.object,
 
         initial_page_size: PropTypes.number,
+        initial_start_row: PropTypes.number,
 
         // Additional columns to add (should be formatted with a
         // custom renderer).
@@ -567,6 +591,10 @@ class VeloPagedTable extends Component {
 
         // If set we update the callback with the pagination state.
         setPageState: PropTypes.func,
+
+        // React router props.
+        is_fullscreen: PropTypes.bool,
+        history: PropTypes.object,
     }
 
     state = {
@@ -576,12 +604,12 @@ class VeloPagedTable extends Component {
         download: false,
         toggles: {},
         start_row: 0,
-        page_size: 10,
 
         // If the table has an index this will be the total number of
-        // rows in the table. If it is -1 then we dont know the total
+        // rows in the table. If it is -1 then we don't know the total
         // number.
-        total_size: 0,
+        total_size: -1,   // Initialize to -1 because we don't know the
+                          // size until the first API call.
         loading: true,
 
         // A transform applied on the basic table.
@@ -590,6 +618,8 @@ class VeloPagedTable extends Component {
         last_data: [],
 
         stack_path: [],
+        stack_start_row: 0,
+        stack_page_size: 10,
 
         showStackDialog: false,
 
@@ -600,12 +630,34 @@ class VeloPagedTable extends Component {
         column_widths: {},
 
         compact_columns: {},
+
+        start_selection_idx: -1,
+
+        guid: "",
+
+        // Maintain the page size in the state as well to get
+        // react to refresh when changed.
+        page_size: 10,
+
+        // Set to true when the user updated the paginator - in this
+        // case we ignore the initial_start_row.
+        paginator_chaged_row: false,
     }
 
     componentDidMount = () => {
         this.source = CancelToken.source();
-        this.setState({page_size: this.props.initial_page_size || 10});
+        if(this.props.initial_page_size > 0) {
+            setItem(schema.CurrentPageSizeKey,
+                    this.props.initial_page_size);
+        }
 
+        let page_size = getItem(schema.CurrentPageSizeKey) || 10;
+        let transform = this.props.params && this.props.params.transform;
+        this.setState({
+            guid: getID(),
+            page_size: page_size,
+            transform: transform || {},
+        });
         this.fetchRows();
     }
 
@@ -635,6 +687,7 @@ class VeloPagedTable extends Component {
             prevState.start_row !== this.state.start_row ||
             prevState.page_size !== this.state.page_size ||
             !_.isEqual(prevState.transform, this.state.transform)) {
+
             this.fetchRows();
         }
     }
@@ -648,6 +701,10 @@ class VeloPagedTable extends Component {
     }
 
     getColumnRenderer = column => {
+        if(this.props.formatters && this.props.formatters[column]) {
+            return getFormatter(this.props.formatters[column], column);
+        }
+
         if(this.props.renderers && this.props.renderers[column]) {
             return this.props.renderers[column];
         }
@@ -681,7 +738,12 @@ class VeloPagedTable extends Component {
         }
         return <TransformViewer
                  transform={transform}
-                 setTransform={t=>this.setState({transform: t})}
+                 setTransform={t=>{
+                     this.setState({transform: t});
+                     if(this.props.setTransform) {
+                         this.props.setTransform(t);
+                     };
+                 }}
                />;
     }
 
@@ -691,6 +753,7 @@ class VeloPagedTable extends Component {
             return;
         }
 
+        let page_size = getItem(schema.CurrentPageSizeKey) || 10;
         let params = Object.assign({}, this.props.params);
         let transform = Object.assign({}, this.state.transform || {});
         if(_.isEmpty(transform) && !_.isEmpty(this.props.transform)) {
@@ -699,10 +762,22 @@ class VeloPagedTable extends Component {
 
         Object.assign(params, transform);
         params.start_row = this.state.start_row || 0;
+
+        // Set the start row to the initial_start_row if the user had
+        // not updated the page yet.
+        if(!this.state.paginator_chaged_row &&
+           this.props.initial_start_row > 0 &&
+           this.props.initial_start_row != params.start_row) {
+            this.setState({
+                start_row: this.props.initial_start_row,
+            });
+            params.start_row = this.props.initial_start_row;
+        }
+
         if (params.start_row < 0) {
             params.start_row = 0;
         }
-        params.rows = this.state.page_size;
+        params.rows = page_size;
         params.sort_direction = params.sort_direction === "Ascending";
 
         let url = this.props.url || "v1/GetTable";
@@ -716,11 +791,10 @@ class VeloPagedTable extends Component {
             if (response.cancel) {
                 return;
             }
-
             let stack_path = response.data && response.data.stack_path;
             let pageData = PrepareData(response.data);
             let toggles = Object.assign({}, this.state.toggles);
-            let columns = pageData.columns;
+            let columns = pageData.columns || [];
             if (this.props.extra_columns) {
                 columns = columns.concat(this.props.extra_columns);
             };
@@ -743,7 +817,7 @@ class VeloPagedTable extends Component {
                 });
 
                 // If all the columns are hidden, then just show them
-                // all beause we need to show something.
+                // all because we need to show something.
                 if (hidden === columns.length) {
                     toggles = {};
                 }
@@ -752,8 +826,18 @@ class VeloPagedTable extends Component {
                 pageData.rows = _.map(pageData.rows, this.props.row_filter);
             }
 
+            // We are trying to seek past the end of the table, reset
+            // to the start.
+            let total_size = parseInt(response.data.total_rows || 0);
+            if(total_size < params.start_row) {
+                this.setState({start_row: 0});
+                if(this.props.setPageState) {
+                    this.props.setPageState({start_row: 0});
+                }
+            }
+
             this.setState({loading: false,
-                           total_size: parseInt(response.data.total_rows || 0),
+                           total_size: total_size,
                            rows: pageData.rows,
                            all_columns: pageData.columns,
                            toggles: toggles,
@@ -765,13 +849,33 @@ class VeloPagedTable extends Component {
                 this.props.setPageState({
                     total_size: parseInt(response.data.total_rows || 0),
                     start_row: this.state.start_row,
-                    page_size: this.state.page_size,
-                    onRowChange: row_offset=>this.setState({start_row: row_offset}),
-                    onPageSizeChange: size=>this.setState({page_size: size}),
+                    page_size: page_size,
+                    onRowChange: row_offset=>this.setState({
+                        start_row: row_offset}),
+                    onPageSizeChange: size=>setItem(
+                        schema.CurrentPageSizeKey, size),
                 });
             }
 
-        }).catch(() => {
+            if(this.state.select_on_load >= 0 &&
+               this.state.select_on_load < pageData.rows.length) {
+                let row = pageData.rows[this.state.select_on_load];
+                this.selectRow(row, this.state.select_on_load, false);
+                this.setState({select_on_load: -1});
+            }
+
+            if(this.props.selectRow && this.props.selectRow.isSelectedCB) {
+                _.each(pageData.rows, (row, idx)=>{
+                    if(this.props.selectRow.isSelectedCB(row,idx)) {
+                        this.setState({
+                            selected_row: row,
+                            selected_row_idx: idx,
+                        });
+                    };
+                });
+            };
+
+        }).catch(response=>{
             this.setState({loading: false, rows: [], columns: [], stack_path: []});
         });
     }
@@ -841,6 +945,16 @@ class VeloPagedTable extends Component {
             }
         });
         return res;
+    }
+
+    fullscreen_state = ()=>{
+        let state = {
+            params: this.props.params,
+            url: this.props.url,
+            env: this.props.env,
+            formatters: this.props.formatters,
+        };
+        return "/fullscreen/table/" + btoa(serializeJSON(state));
     }
 
     renderToolbar = ()=>{
@@ -937,13 +1051,21 @@ class VeloPagedTable extends Component {
                     <span className="sr-only">{T("Download CSV")}</span>
                   </Button>
                 </ToolTip>
-
-                { this.renderPaginator() }
+                { !this.props.is_fullscreen &&
+                  <ToolTip tooltip={T("Fullscreen")}>
+                    <Link to={this.fullscreen_state()}
+                          target="_blank" rel="noopener noreferrer"
+                          role="button" className="btn btn-default">
+                      <FontAwesomeIcon icon="maximize"/>
+                      <span className="sr-only">{T("Fullscreen")}</span>
+                    </Link>
+                  </ToolTip> }
 
               </ButtonGroup>
-                <ButtonGroup className="float-right">
-                  { this.getTransformedRenderer(transformed) }
-                </ButtonGroup>
+              { this.renderPaginator() }
+              <ButtonGroup className="float-right">
+                { this.getTransformedRenderer(transformed) }
+              </ButtonGroup>
               { this.props.toolbar || <></> }
             </Navbar>
         );
@@ -1045,6 +1167,7 @@ class VeloPagedTable extends Component {
                   { this.state.transform.editing ?
                     <ButtonGroup className="hover-buttons">
                       <ColumnFilter column={column}
+                                    table_id={this.state.guid}
                                     transform={this.state.transform}
                                     setTransform={this.setTransform}
                       />
@@ -1057,7 +1180,9 @@ class VeloPagedTable extends Component {
                                   className="visible"
                                   target="_blank" rel="noopener noreferrer"
                                   onClick={e=>{
-                                      this.setState({showStackDialog: column});
+                                      this.setState({
+                                          showStackDialog: column,
+                                      });
                                       e.preventDefault();
                                       return false;
                                   }}>
@@ -1071,6 +1196,7 @@ class VeloPagedTable extends Component {
                       />
 
                       <ColumnFilter column={column}
+                                    table_id={this.state.guid}
                                     transform={this.state.transform}
                                     setTransform={this.setTransform}
                       />
@@ -1175,7 +1301,7 @@ class VeloPagedTable extends Component {
                </React.Fragment>;
     };
 
-    selectRow = (row, idx)=>{
+    selectRow = (row, idx, start_region)=>{
         if (!this.props.selectRow) {
             return;
         }
@@ -1184,14 +1310,62 @@ class VeloPagedTable extends Component {
             this.props.selectRow.onSelect(row);
         }
 
+        if(this.props.selectRow.onMultiSelect) {
+            if(start_region || this.state.start_selection_idx < 0) {
+                this.props.selectRow.onMultiSelect([row]);
+            } else {
+                let rows = [];
+                let first = this.state.start_selection_idx;
+                let last = idx;
+                if (first > last) {
+                    let tmp = last;
+                    last = first;
+                    first = tmp;
+                }
+
+                for(let i=first;i<=last;i++) {
+                    rows.push(this.state.rows[i]);
+                };
+
+                this.props.selectRow.onMultiSelect(rows);
+            }
+
+            // First click without shift: Clear end selection and set start selection.
+            if(start_region) {
+                this.setState({end_selection_idx: -1, start_selection_idx: idx});
+
+                // Second click with a shift: Set end selection
+            } else if (this.state.start_selection_idx >= 0) {
+                this.setState({end_selection_idx: idx});
+            }
+        }
+
         this.setState({selected_row: row, selected_row_idx: idx});
     }
 
+    isRowSelected = idx=>{
+        if(this.state.start_selection_idx >= 0 &&
+           this.state.end_selection_idx >= 0) {
+            let start = this.state.start_selection_idx;
+            let end = this.state.end_selection_idx;
+            if (start > end) {
+                let tmp = start;
+                start = end;
+                end = tmp;
+            };
+            return idx >= start  && idx <= end;
+        }
+        return this.state.selected_row_idx === idx;
+    }
+
     renderRow = (row, idx)=>{
-        let selected_cls = (this.props.selectRow &&
+        let last_selected_cls = (this.props.selectRow &&
                             this.props.selectRow.classes) || "row-selected";
-        if(this.state.selected_row_idx !== idx) {
-            selected_cls = "";
+        let selected_cls = "";
+        if(this.state.selected_row_idx === idx) {
+            selected_cls += " " + last_selected_cls;
+        } else if(this.isRowSelected(idx)) {
+            selected_cls += " row-multi-selected " + last_selected_cls;
         }
 
         if(this.props.row_classes) {
@@ -1200,7 +1374,13 @@ class VeloPagedTable extends Component {
 
         return (
             <tr key={idx}
-                onClick={x=>this.selectRow(row, idx)}
+                onClick={e=>{
+                    // Prevent the browser from selecting with shift key
+                    if (e.shiftKey) {
+                        document.getSelection().removeAllRanges();
+                    }
+                    this.selectRow(row, idx, !e.shiftKey);
+                }}
                 className={selected_cls}>
               {_.map(this.activeColumns(), c=>this.renderCell(c, row, idx))}
             </tr>);
@@ -1237,24 +1417,172 @@ class VeloPagedTable extends Component {
         this.setState({columns: new_columns});
     }
 
+    getLastPage = ()=>{
+        if(this.state.total_size < 0) {
+            return 0 ;
+        };
+
+        let page_size = getItem(schema.CurrentPageSizeKey) || 10;
+        let total_size = parseInt(this.state.total_size || 0);
+        let total_pages = parseInt(total_size / page_size) + 1;
+        let last_page = total_pages - 1;
+
+        // Ensure the last page has some data - otherwise back up one
+        // page.
+        if (last_page * page_size===this.state.total_size) {
+            last_page -= 1;
+        }
+
+        if (last_page <= 0) {
+            last_page = 0;
+        }
+
+        return last_page;
+    }
+
+    nextSelection = (e)=>{
+        if(e){
+            e.preventDefault();
+            e.stopPropagation();
+        }
+
+
+        let rows_length = this.state.rows.length;
+        if(rows_length === 0 || this.state.selected_row_idx < 0 ||
+           !this.props.selectRow) {
+            return;
+        };
+
+        let next_row = this.state.selected_row_idx + 1;
+        if(next_row < rows_length) {
+            let row = this.state.rows[next_row];
+            this.selectRow(row, next_row, true);
+        } else if(next_row + this.state.start_row < this.state.total_size) {
+            // Next page
+            this.nextPage();
+            this.setState({select_on_load: 0});
+        }
+    }
+
+    prevSelection = e=>{
+        if(e){
+            e.preventDefault();
+            e.stopPropagation();
+        }
+
+        if(this.state.selected_row_idx >= 0 && this.props.selectRow) {
+            let prev_row = this.state.selected_row_idx - 1;
+
+            if(prev_row >= 0) {
+                let row = this.state.rows[prev_row];
+                this.selectRow(row, prev_row, true);
+            } else if(prev_row + this.state.start_row >= 0) {
+                // Previous page
+                this.previousPage();
+                this.setState({select_on_load: 0});
+            }
+        }
+    }
+
+    nextPage = (e)=>{
+        if(e){
+            e.preventDefault();
+            e.stopPropagation();
+        }
+        let page_size = getItem(schema.CurrentPageSizeKey) || 10;
+        let last_page = this.getLastPage();
+        let current_page = parseInt(this.state.start_row / page_size);
+        let next_page = current_page + 1;
+
+        if ( next_page <= last_page) {
+            this.setState({start_row: next_page * page_size });
+        }
+
+        if(this.state.selected_row_idx >= 0 && this.props.selectRow) {
+            this.setState({select_on_load: this.state.selected_row_idx});
+        }
+    }
+
+    previousPage = (e)=>{
+        if(e) {
+            e.preventDefault();
+            e.stopPropagation();
+        }
+
+        let page_size = getItem(schema.CurrentPageSizeKey) || 10;
+        let current_page = parseInt(this.state.start_row / page_size);
+        let next_page = current_page - 1;
+        if ( next_page >= 0) {
+            this.setState({start_row: next_page * page_size });
+        }
+
+        if(this.state.selected_row_idx >= 0 && this.props.selectRow) {
+            this.setState({select_on_load: this.state.selected_row_idx});
+        }
+    }
+
+    gotoHome = e=>{
+        if(e) {
+            e.preventDefault();
+            e.stopPropagation();
+        }
+
+        this.setState({start_row: 0 });
+        if(this.state.selected_row_idx >= 0 && this.props.selectRow) {
+            this.setState({select_on_load: 0});
+        }
+    }
+
+    gotoEnd = e=>{
+        if(e) {
+            e.preventDefault();
+            e.stopPropagation();
+        }
+
+        let page_size = getItem(schema.CurrentPageSizeKey) || 10;
+        let last_page = this.getLastPage();
+        this.setState({start_row: last_page * page_size });
+
+        if(this.state.selected_row_idx >= 0 && this.props.selectRow) {
+            this.setState({select_on_load: 0});
+        }
+    }
+
     renderPaginator = (direction)=>{
-        let end = this.state.start_row + this.state.page_size;
+        let page_size = getItem(schema.CurrentPageSizeKey) || 10;
+        let end = this.state.start_row + page_size;
         if(end>this.state.total_size) {
             end=this.state.total_size;
         }
 
         return (
             <>
-              <TablePaginationControl
-                total_size={this.state.total_size}
-                start_row={this.state.start_row}
-                page_size={this.state.page_size}
-                current_page={this.state.start_row / this.state.page_size}
-                onRowChange={row_offset=>this.setState({start_row: row_offset})}
-                onPageSizeChange={size=>this.setState({page_size: size})}
-                direction={direction}
-              />
-            </>    );
+              <HotKeys keyMap={this.keymap} component={"span"} handlers={this.handlers}>
+                <TablePaginationControl
+                  total_size={this.state.total_size}
+                  start_row={this.state.start_row}
+                  page_size={page_size || this.state.page_size}
+                  current_page={this.state.start_row / page_size}
+                  onRowChange={(row_offset)=>{
+                      if(this.state.start_row != row_offset) {
+                          this.setState({
+                              start_row: row_offset,
+                              paginator_chaged_row: true,
+                          });
+                      }
+                  }}
+                  onPageSizeChange={size=>{
+                      setItem(schema.CurrentPageSizeKey, size);
+
+                      // We do not use this state but we need to set
+                      // it to get react to redraw.
+                      this.setState({page_size: size});
+                  }}
+                  direction={direction}
+                />
+              </HotKeys>
+            </>
+        );
     }
 
     getDesc = c=>{
@@ -1270,21 +1598,30 @@ class VeloPagedTable extends Component {
     renderTable = ()=>{
         return (
             <>
-              <Table className="paged-table">
-                <thead>
-                  <tr className="paged-table-header">
-                    {_.map(this.activeColumns(), this.renderHeader)}
-                  </tr>
-                </thead>
-                <tbody className="fixed-table-body">
-                  {_.map(this.state.rows, this.renderRow)}
-                </tbody>
-              </Table>
+              <HotKeys keyMap={this.keymap}
+                       className="table-panel"
+                       component={"div"} handlers={this.handlers}>
+                <Table tabIndex="0" className="paged-table">
+                  <thead>
+                    <tr className="paged-table-header">
+                      {_.map(this.activeColumns(), this.renderHeader)}
+                    </tr>
+                  </thead>
+                  <tbody className="fixed-table-body">
+                    {_.map(this.state.rows, this.renderRow)}
+                  </tbody>
+                </Table>
+              </HotKeys>
+
               { this.state.showStackDialog &&
                 <StackDialog
                   name={this.state.showStackDialog}
-                  onClose={()=>this.setState({showStackDialog: false})}
-                  navigateToRow={row=>this.setState({start_row: row})}
+                  onClose={()=>this.setState({
+                      showStackDialog: false,
+                  })}
+                  navigateToRow={row=>this.setState({
+                      start_row: row,
+                  })}
                   stack_path={this.state.stack_path}
 
                   transform={this.state.stack_transforms[
@@ -1294,20 +1631,47 @@ class VeloPagedTable extends Component {
                       stack_transforms[this.state.showStackDialog] = t;
                       this.setState({stack_transforms: stack_transforms});
                   }}
+                  setPageState={x=>{
+                      this.setState({
+                          stack_start_row: x.start_row,
+                          stack_page_size: x.page_size,
+                      });
+                  }}
+                  start_row={this.state.stack_start_row}
+                  page_size={this.state.stack_page_size}
                 />
               }
             </>
         );
     }
 
+    keymap={
+        NEXT: "n",
+        PREVIOUS: "p",
+        NEXT_SELECTION: "k",
+        PREVIOUS_SELECTION: "j",
+        END: "End",
+        HOME: "Home",
+    };
+
+    handlers={
+        NEXT: this.nextPage,
+        PREVIOUS: this.previousPage,
+        NEXT_SELECTION: this.nextSelection,
+        PREVIOUS_SELECTION: this.prevSelection,
+        END: this.gotoEnd,
+        HOME: this.gotoHome,
+    };
+
     render = ()=>{
         return (
-            <>{ this.renderToolbar() }
-            { _.isEmpty(this.state.columns) ?
-              <div className="no-content">
-                {T("Table contains no data")}
-              </div>
-              : this.renderTable()}
+            <>
+                  { this.renderToolbar() }
+                  { _.isEmpty(this.state.columns) ?
+                    <div className="no-content">
+                      {T("Table contains no data")}
+                    </div>
+                    : this.renderTable()}
             </>);
     }
 }
@@ -1327,42 +1691,46 @@ export class TransformViewer extends Component {
 
         if (transform.filter_column) {
             result.push(
-                <ToolTip tooltip={T("Clear")} key="1" >
-                  <Button onClick={()=>{
-                      let new_transform = Object.assign({}, this.props.transform);
-                      new_transform.filter_column = undefined;
-                      this.props.setTransform(new_transform);
-                  }}
-                          className="table-transformed"
-                          variant="outline-dark">
-                    { transform.filter_column } ( {transform.filter_regex} )
-                    <span className="transform-button">
-                      <FontAwesomeIcon icon="filter"/>
-                    </span>
-                  </Button>
-                </ToolTip>
+                <div className="transform-viewer"  key={result.length}>
+                  <ToolTip tooltip={T("Clear")} key="1">
+                    <Button onClick={()=>{
+                        let new_transform = Object.assign({}, this.props.transform);
+                        new_transform.filter_column = undefined;
+                        this.props.setTransform(new_transform);
+                    }}
+                            className="table-transformed"
+                            variant="outline-dark">
+                      { transform.filter_column } ( {transform.filter_regex} )
+                      <span className="transform-button">
+                        <FontAwesomeIcon icon="filter"/>
+                      </span>
+                    </Button>
+                  </ToolTip>
+                </div>
             );
         }
 
         if (transform.sort_column) {
             result.push(
-                <ToolTip tooltip={T("Transformed")} key="2" >
-                  <Button onClick={()=>{
-                      let new_transform = Object.assign({}, this.props.transform);
-                      new_transform.sort_column = undefined;
-                      this.props.setTransform(new_transform);
-                  }}
-                          variant="outline-dark">
-                    {transform.sort_column}
-                    <span className="transform-button">
-                      {
-                          transform.sort_direction === "Ascending" ?
-                              <FontAwesomeIcon icon="sort-alpha-up"/> :
-                              <FontAwesomeIcon icon="sort-alpha-down"/>
-                      }
-                    </span>
-                  </Button>
-                </ToolTip>
+                <div className="transform-viewer" key={result.length}>
+                  <ToolTip tooltip={T("Transformed")} key="2" >
+                    <Button onClick={()=>{
+                        let new_transform = Object.assign({}, this.props.transform);
+                        new_transform.sort_column = undefined;
+                        this.props.setTransform(new_transform);
+                    }}
+                            variant="outline-dark">
+                      {transform.sort_column}
+                      <span className="transform-button">
+                        {
+                            transform.sort_direction === "Ascending" ?
+                                <FontAwesomeIcon icon="sort-alpha-up"/> :
+                                <FontAwesomeIcon icon="sort-alpha-down"/>
+                        }
+                      </span>
+                    </Button>
+                  </ToolTip>
+                </div>
             );
         }
 

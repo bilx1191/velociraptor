@@ -75,6 +75,7 @@ func streamQuery(
 
 	response_channel := make(chan *actions_proto.VQLResponse)
 	sub_ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	scope_logger := MakeLogger(sub_ctx, response_channel)
 
@@ -83,6 +84,7 @@ func streamQuery(
 	if err != nil {
 		return err
 	}
+
 	repository, err := manager.GetGlobalRepository(config_obj)
 	if err != nil {
 		return err
@@ -134,18 +136,23 @@ func streamQuery(
 		}()
 	}
 
-	// Throttle the query if required.
-	t, closer := throttler.NewThrottler(sub_ctx, scope, config_obj,
-		0, float64(arg.CpuLimit), 0)
-	scope.SetThrottler(t)
-	scope.AddDestructor(closer)
-
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		defer close(response_channel)
 		defer scope.Close()
 		defer cancel()
+
+		// Throttle the query if required. This must run in a
+		// goroutine so it can emit logs otherwise we deadlock!
+		t, closer := throttler.NewThrottler(sub_ctx, scope, config_obj,
+			0, float64(arg.CpuLimit), 0)
+		scope.SetThrottler(t)
+		err = scope.AddDestructor(closer)
+		if err != nil {
+			closer()
+			return
+		}
 
 		scope.Log("Starting query execution.")
 
@@ -237,7 +244,8 @@ func (self *logWriter) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func MakeLogger(ctx context.Context, output chan *actions_proto.VQLResponse) *log.Logger {
+func MakeLogger(ctx context.Context,
+	output chan *actions_proto.VQLResponse) *log.Logger {
 	result := &logWriter{output: output, ctx: ctx}
 	return log.New(result, "", 0)
 }

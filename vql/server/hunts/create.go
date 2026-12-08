@@ -25,14 +25,17 @@ import (
 	"google.golang.org/protobuf/proto"
 	"www.velocidex.com/golang/velociraptor/acls"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	crypto_proto "www.velocidex.com/golang/velociraptor/crypto/proto"
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
+	"www.velocidex.com/golang/velociraptor/logging"
+	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/velociraptor/vql/acl_managers"
 	"www.velocidex.com/golang/velociraptor/vql/functions"
+	"www.velocidex.com/golang/velociraptor/vql/orgs"
 	"www.velocidex.com/golang/velociraptor/vql/tools/collector"
 	vql_utils "www.velocidex.com/golang/velociraptor/vql/utils"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -40,22 +43,30 @@ import (
 	"www.velocidex.com/golang/vfilter"
 )
 
+var (
+	// Set for tests only
+	AllowHuntsOnServer = false
+)
+
 type ScheduleHuntFunctionArg struct {
-	Description   string           `vfilter:"optional,field=description,doc=Description of the hunt"`
-	Artifacts     []string         `vfilter:"required,field=artifacts,doc=A list of artifacts to collect"`
-	Expires       vfilter.LazyExpr `vfilter:"optional,field=expires,doc=A time for expiry (e.g. now() + 1800)"`
-	Spec          vfilter.Any      `vfilter:"optional,field=spec,doc=Parameters to apply to the artifacts"`
-	Timeout       uint64           `vfilter:"optional,field=timeout,doc=Set query timeout (default 10 min)"`
-	OpsPerSecond  float64          `vfilter:"optional,field=ops_per_sec,doc=Set query ops_per_sec value"`
-	CpuLimit      float64          `vfilter:"optional,field=cpu_limit,doc=Set query ops_per_sec value"`
-	IopsLimit     float64          `vfilter:"optional,field=iops_limit,doc=Set query ops_per_sec value"`
-	MaxRows       uint64           `vfilter:"optional,field=max_rows,doc=Max number of rows to fetch"`
-	MaxBytes      uint64           `vfilter:"optional,field=max_bytes,doc=Max number of bytes to upload"`
-	Pause         bool             `vfilter:"optional,field=pause,doc=If specified the new hunt will be in the paused state"`
-	IncludeLabels []string         `vfilter:"optional,field=include_labels,doc=If specified only include these labels"`
-	ExcludeLabels []string         `vfilter:"optional,field=exclude_labels,doc=If specified exclude these labels"`
-	OS            string           `vfilter:"optional,field=os,doc=If specified target this OS"`
-	OrgIds        []string         `vfilter:"optional,field=org_id,doc=If set the collection will be started in the specified orgs."`
+	Description   string            `vfilter:"optional,field=description,doc=Description of the hunt"`
+	Tags          []string          `vfilter:"optional,field=tags,doc=A list of tags to add to the hunt"`
+	Artifacts     []string          `vfilter:"required,field=artifacts,doc=A list of artifacts to collect"`
+	Expires       vfilter.LazyExpr  `vfilter:"optional,field=expires,doc=A time for expiry (e.g. now() + 1800)"`
+	Spec          vfilter.Any       `vfilter:"optional,field=spec,doc=Parameters to apply to the artifacts"`
+	Timeout       uint64            `vfilter:"optional,field=timeout,doc=Set query timeout (default 10 min)"`
+	OpsPerSecond  float64           `vfilter:"optional,field=ops_per_sec,doc=Set query ops_per_sec value"`
+	CpuLimit      float64           `vfilter:"optional,field=cpu_limit,doc=Set query ops_per_sec value"`
+	IopsLimit     float64           `vfilter:"optional,field=iops_limit,doc=Set query ops_per_sec value"`
+	MaxRows       uint64            `vfilter:"optional,field=max_rows,doc=Max number of rows to fetch"`
+	MaxBytes      uint64            `vfilter:"optional,field=max_bytes,doc=Max number of bytes to upload"`
+	Pause         bool              `vfilter:"optional,field=pause,doc=If specified the new hunt will be in the paused state"`
+	IncludeLabels []string          `vfilter:"optional,field=include_labels,doc=If specified only include these labels"`
+	ExcludeLabels []string          `vfilter:"optional,field=exclude_labels,doc=If specified exclude these labels"`
+	OS            string            `vfilter:"optional,field=os,doc=If specified target this OS"`
+	HostnameRegex string            `vfilter:"optional,field=hostname_regex,doc=If specified only include clients with a hostname or FQDN that matches this regex"`
+	Metadata      *ordereddict.Dict `vfilter:"optional,field=metadata,doc=If specified only include clients with matching metadata. A dict of metadata key to a regex for the value. The keys must be listed in Defaults.indexed_client_metadata."`
+	OrgIds        []string          `vfilter:"optional,field=org_id,doc=If set the collection will be started in the specified orgs."`
 }
 
 type ScheduleHuntFunction struct{}
@@ -106,18 +117,9 @@ func (self *ScheduleHuntFunction) Call(ctx context.Context,
 		return vfilter.Null{}
 	}
 
-	// Only the org admin is allowed to launch on multiple orgs.
-	if len(arg.OrgIds) > 0 {
-		err := vql_subsystem.CheckAccess(scope, acls.ORG_ADMIN)
-		if err != nil {
-			scope.Log("hunt: %v", err)
-			return vfilter.Null{}
-		}
-
-	} else {
-		// Schedule on the current org
-		arg.OrgIds = append(arg.OrgIds, utils.NormalizedOrgId(config_obj.OrgId))
-	}
+	// Schedule on the current org and other orgs
+	arg.OrgIds = append(arg.OrgIds, utils.NormalizedOrgId(config_obj.OrgId))
+	arg.OrgIds = utils.Uniquify(arg.OrgIds)
 
 	repository, err := vql_utils.GetRepository(scope)
 	if err != nil {
@@ -125,9 +127,9 @@ func (self *ScheduleHuntFunction) Call(ctx context.Context,
 		return vfilter.Null{}
 	}
 
+	principal := vql_subsystem.GetPrincipal(scope)
 	request := &flows_proto.ArtifactCollectorArgs{
-		Creator:        vql_subsystem.GetPrincipal(scope),
-		Artifacts:      arg.Artifacts,
+		Creator:        principal,
 		OpsPerSecond:   float32(arg.OpsPerSecond),
 		CpuLimit:       float32(arg.CpuLimit),
 		IopsLimit:      float32(arg.IopsLimit),
@@ -136,9 +138,8 @@ func (self *ScheduleHuntFunction) Call(ctx context.Context,
 		MaxUploadBytes: arg.MaxBytes,
 	}
 
-	principal := vql_subsystem.GetPrincipal(scope)
-	err = collector.AddSpecProtobuf(ctx, config_obj, repository, scope,
-		arg.Spec, request)
+	request.Specs, request.Artifacts, err = collector.AddSpecProtobuf(
+		ctx, config_obj, repository, scope, arg.Spec, arg.Artifacts)
 	if err != nil {
 		scope.Log("hunt: %v", err)
 		return vfilter.Null{}
@@ -157,25 +158,23 @@ func (self *ScheduleHuntFunction) Call(ctx context.Context,
 		State:           state,
 	}
 
-	if len(arg.IncludeLabels) > 0 {
-		if arg.OS != "" {
-			scope.Log("hunt: Both OS and label conditions set, ignoring OS")
-		}
+	if len(arg.Tags) > 0 {
+		hunt_request.Tags = append(hunt_request.Tags, arg.Tags...)
+	}
 
-		hunt_request.Condition = &api_proto.HuntCondition{
-			UnionField: &api_proto.HuntCondition_Labels{
-				Labels: &api_proto.HuntLabelCondition{
-					Label: arg.IncludeLabels,
-				},
-			},
+	// All the conditions the caller gave must match the client.
+	condition := &api_proto.HuntCondition{
+		HostnameRegex: arg.HostnameRegex,
+	}
+
+	if len(arg.IncludeLabels) > 0 {
+		condition.Labels = &api_proto.HuntLabelCondition{
+			Label: arg.IncludeLabels,
 		}
 	}
 
 	if len(arg.ExcludeLabels) > 0 {
-		if hunt_request.Condition == nil {
-			hunt_request.Condition = &api_proto.HuntCondition{}
-		}
-		hunt_request.Condition.ExcludedLabels = &api_proto.HuntLabelCondition{
+		condition.ExcludedLabels = &api_proto.HuntLabelCondition{
 			Label: arg.ExcludeLabels,
 		}
 	}
@@ -184,34 +183,36 @@ func (self *ScheduleHuntFunction) Call(ctx context.Context,
 	case "":
 		// Not specified
 	case "linux":
-		hunt_request.Condition = &api_proto.HuntCondition{
-			UnionField: &api_proto.HuntCondition_Os{
-				Os: &api_proto.HuntOsCondition{
-					Os: api_proto.HuntOsCondition_LINUX,
-				},
-			},
+		condition.Os = &api_proto.HuntOsCondition{
+			Os: api_proto.HuntOsCondition_LINUX,
 		}
 	case "windows":
-		hunt_request.Condition = &api_proto.HuntCondition{
-			UnionField: &api_proto.HuntCondition_Os{
-				Os: &api_proto.HuntOsCondition{
-					Os: api_proto.HuntOsCondition_WINDOWS,
-				},
-			},
+		condition.Os = &api_proto.HuntOsCondition{
+			Os: api_proto.HuntOsCondition_WINDOWS,
 		}
-
 	case "darwin":
-		hunt_request.Condition = &api_proto.HuntCondition{
-			UnionField: &api_proto.HuntCondition_Os{
-				Os: &api_proto.HuntOsCondition{
-					Os: api_proto.HuntOsCondition_OSX,
-				},
-			},
+		condition.Os = &api_proto.HuntOsCondition{
+			Os: api_proto.HuntOsCondition_OSX,
 		}
 
 	default:
 		scope.Log("hunt: OS condition invalid %v (should be linux, windows, darwin)", arg.OS)
 		return vfilter.Null{}
+	}
+
+	if arg.Metadata != nil {
+		for _, item := range arg.Metadata.Items() {
+			condition.Metadata = append(condition.Metadata,
+				&api_proto.HuntMetadataCondition{
+					Key:   item.Key,
+					Regex: utils.ToString(item.Value),
+				})
+		}
+	}
+
+	// Leave the condition unset for a hunt that runs everywhere.
+	if !proto.Equal(condition, &api_proto.HuntCondition{}) {
+		hunt_request.Condition = condition
 	}
 
 	org_manager, err := services.GetOrgManager()
@@ -221,14 +222,25 @@ func (self *ScheduleHuntFunction) Call(ctx context.Context,
 	}
 
 	var orgs_we_scheduled []string
-
-	var new_hunt *api_proto.Hunt
+	var res_hunt vfilter.Any
 
 	// Schedule the hunt on all the relevant orgs.
 	for _, org_id := range arg.OrgIds {
 		org_config_obj, err := org_manager.GetOrgConfig(org_id)
 		if err != nil {
 			scope.Log("hunt: %v", err)
+			continue
+		}
+
+		// Handle redirected orgs
+		if org_config_obj.OrgRedirected {
+			args.Delete("org_id")
+			res := orgs.RedirectFunctionToOrg(
+				ctx, org_config_obj, scope,
+				org_id, self, args)
+			if res_hunt == nil {
+				res_hunt = res
+			}
 			continue
 		}
 
@@ -256,7 +268,9 @@ func (self *ScheduleHuntFunction) Call(ctx context.Context,
 			org_hunt_request.OrgIds = arg.OrgIds
 		}
 
-		new_hunt, err = hunt_dispatcher.CreateHunt(
+		// It is possible that the hunt can not be scheduled on this
+		// org because the artifacts do not exist there. Just skip it.
+		new_hunt, err := hunt_dispatcher.CreateHunt(
 			ctx, org_config_obj, acl_manager, org_hunt_request)
 		if err != nil {
 			scope.Log("hunt: %v", err)
@@ -268,22 +282,30 @@ func (self *ScheduleHuntFunction) Call(ctx context.Context,
 		// The first hunt will create an Id then subsequent hunts will
 		// reuse same ID.
 		hunt_request.HuntId = new_hunt.HuntId
+
+		if res_hunt == nil {
+			res_hunt = new_hunt
+		}
 	}
 
-	if new_hunt == nil {
+	if len(orgs_we_scheduled) == 0 {
 		return vfilter.Null{}
 	}
 
-	services.LogAudit(ctx,
+	err = services.LogAudit(ctx,
 		config_obj, principal, "CreateHunt",
 		ordereddict.NewDict().
-			Set("hunt_id", new_hunt.HuntId).
+			Set("hunt_id", hunt_request.HuntId).
 			Set("details", vfilter.RowToDict(ctx, scope, arg)).
 			Set("orgs", orgs_we_scheduled))
+	if err != nil {
+		logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+		logger.Error("<red>CreateHunt</> %v %v", principal, hunt_request.HuntId)
+	}
 
 	return ordereddict.NewDict().
-		Set("HuntId", new_hunt.HuntId).
-		Set("Request", new_hunt)
+		Set("HuntId", hunt_request.HuntId).
+		Set("Request", res_hunt)
 }
 
 func (self ScheduleHuntFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
@@ -291,7 +313,8 @@ func (self ScheduleHuntFunction) Info(scope vfilter.Scope, type_map *vfilter.Typ
 		Name:     "hunt",
 		Doc:      "Launch an artifact collection against a client.",
 		ArgType:  type_map.AddType(scope, &ScheduleHuntFunctionArg{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.START_HUNT, acls.ORG_ADMIN).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.START_HUNT, acls.ORG_ADMIN).Build(),
+		Version:  4,
 	}
 }
 
@@ -338,6 +361,14 @@ func (self *AddToHuntFunction) Call(ctx context.Context,
 		return vfilter.Null{}
 	}
 
+	if !AllowHuntsOnServer &&
+		arg.ClientId == constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
+		scope.Log("hunt_add: The server can not participate in a hunt")
+		return vfilter.Null{}
+	}
+
+	principal := vql_subsystem.GetPrincipal(scope)
+
 	// Relaunch the collection.
 	if arg.Relaunch {
 		hunt_dispatcher, err := services.GetHuntDispatcher(config_obj)
@@ -345,7 +376,10 @@ func (self *AddToHuntFunction) Call(ctx context.Context,
 			return vfilter.Null{}
 		}
 
-		hunt_obj, pres := hunt_dispatcher.GetHunt(ctx, arg.HuntId)
+		hunt_obj, pres := hunt_dispatcher.GetHunt(ctx,
+			// Get the full request as we will launch it below.
+			services.GetHuntOptions{Request: true},
+			arg.HuntId)
 		if !pres || hunt_obj == nil ||
 			hunt_obj.StartRequest == nil ||
 			hunt_obj.StartRequest.CompiledCollectorArgs == nil {
@@ -361,14 +395,16 @@ func (self *AddToHuntFunction) Call(ctx context.Context,
 		// Launch the collection against a client. We assume it is
 		// already compiled because hunts always pre-compile their
 		// artifacts.
-		request := proto.Clone(hunt_obj.StartRequest).(*flows_proto.ArtifactCollectorArgs)
+		request := proto.Clone(
+			hunt_obj.StartRequest).(*flows_proto.ArtifactCollectorArgs)
 		request.ClientId = arg.ClientId
 
 		// Generate a new flow id for each request
 		request.FlowId = ""
 
 		arg.FlowId, err = launcher.WriteArtifactCollectionRecord(
-			ctx, config_obj, request, hunt_obj.StartRequest.CompiledCollectorArgs,
+			ctx, config_obj, request,
+			hunt_obj.StartRequest.CompiledCollectorArgs,
 			func(task *crypto_proto.VeloMessage) {
 				client_manager, err := services.GetClientInfoManager(config_obj)
 				if err != nil {
@@ -376,7 +412,7 @@ func (self *AddToHuntFunction) Call(ctx context.Context,
 				}
 
 				// Queue and notify the client about the new tasks
-				client_manager.QueueMessageForClient(
+				_ = client_manager.QueueMessageForClient(
 					ctx, arg.ClientId, task,
 					services.NOTIFY_CLIENT, utils.BackgroundWriter)
 			})
@@ -412,14 +448,17 @@ func (self *AddToHuntFunction) Call(ctx context.Context,
 						FlowId:   arg.FlowId,
 					},
 				})},
-			"Server.Internal.HuntModification", arg.ClientId, "")
+			artifacts.HUNT_MODIFICATIONS.
+				WithSuperUser().WithFrom(principal))
+
 	} else {
 		err = journal.PushRowsToArtifact(ctx, config_obj,
 			[]*ordereddict.Dict{ordereddict.NewDict().
 				Set("HuntId", arg.HuntId).
 				Set("ClientId", arg.ClientId).
 				Set("Override", true)},
-			"System.Hunt.Participation", arg.ClientId, "")
+			artifacts.HUNT_PARTICIPATION.
+				WithSuperUser().WithFrom(principal))
 	}
 
 	if err != nil {
@@ -436,7 +475,8 @@ func (self AddToHuntFunction) Info(scope vfilter.Scope,
 		Name:     "hunt_add",
 		Doc:      "Assign a client to a hunt.",
 		ArgType:  type_map.AddType(scope, &AddToHuntFunctionArg{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.START_HUNT).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.START_HUNT).Build(),
+		Version:  2,
 	}
 }
 

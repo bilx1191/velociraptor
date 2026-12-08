@@ -1,6 +1,7 @@
 name: Windows.System.Handles
 description: |
-  Enumerate the handles from selected processes.
+  Lists open handles (files, registry keys, etc.) for processes
+  matching a regex pattern.
 
   Uncheck all the handle types below to fetch all handle types.
 
@@ -14,9 +15,11 @@ parameters:
     description: Search for File Handles
     type: bool
     default: Y
+
   - name: Key
     description: Search for Key Handles
     type: bool
+
   - name: IncludeAccessMasks
     type: bool
 

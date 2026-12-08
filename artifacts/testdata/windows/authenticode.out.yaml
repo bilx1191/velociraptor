@@ -1,10 +1,16 @@
-LET X = SELECT authenticode(filename="C:/Windows/notepad.exe") AS A, authenticode(filename='c:/Windows/system32/ntoskrnl.exe' ) AS B FROM scope()[]SELECT A.Filename, A.IssuerName, A.SubjectName, B.Filename, B.IssuerName, B.SubjectName FROM X[
+# Notepad is signed via catalog, kernel is normally pe signed.
+Query: LET X = SELECT authenticode(filename="C:/Windows/notepad.exe") AS A, authenticode(filename='c:/Windows/system32/ntoskrnl.exe' ) AS B FROM scope()
+Output: []
+
+Query: SELECT A.Filename, A.IssuerName, A.SubjectName, B.Filename, B.IssuerName, B.SubjectName FROM X
+Output: [
  {
   "A.Filename": "C:\\Windows\\notepad.exe",
   "A.IssuerName": "C=US, ST=Washington, L=Redmond, O=Microsoft Corporation, CN=Microsoft Windows Production PCA 2011",
   "A.SubjectName": "C=US, ST=Washington, L=Redmond, O=Microsoft Corporation, CN=Microsoft Windows",
   "B.Filename": "c:\\Windows\\system32\\ntoskrnl.exe",
-  "B.IssuerName": "C=US, ST=Washington, L=Redmond, O=Microsoft Corporation, CN=Microsoft Windows Production PCA 2011",
+  "B.IssuerName": "C=US, O=Microsoft Corporation, CN=Microsoft Windows Production PCA 2026 RSA2048-SHA256",
   "B.SubjectName": "C=US, ST=Washington, L=Redmond, O=Microsoft Corporation, CN=Microsoft Windows"
  }
 ]
+

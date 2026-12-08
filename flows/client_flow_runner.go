@@ -14,12 +14,12 @@ import (
 	constants "www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/crypto"
 	crypto_proto "www.velocidex.com/golang/velociraptor/crypto/proto"
-	"www.velocidex.com/golang/velociraptor/datastore"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	artifact_paths "www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/result_sets"
 	"www.velocidex.com/golang/velociraptor/services"
@@ -28,15 +28,13 @@ import (
 )
 
 /*
-  This flow runner processes messages from newer clients which support
-  CLIENT_API_VERSION >= 4.
+This flow runner processes messages from newer clients which support
+CLIENT_API_VERSION >= 4.
 
-  These clients maintain the state of the flow on the client
-  itself. This means the server does not need to maintain a lot of
-  information about each flow making it much faster.
-
+These clients maintain the state of the flow on the client
+itself. This means the server does not need to maintain a lot of
+information about each flow making it much faster.
 */
-
 type ClientFlowRunner struct {
 	ctx        context.Context
 	config_obj *config_proto.Config
@@ -44,7 +42,7 @@ type ClientFlowRunner struct {
 	// The completer keeps track of all asynchronous filesystem
 	// operations that will occur so that when everything is written
 	// to disk, the completer can send the System.Flow.Completion
-	// event. This is important as we dont want watchers of
+	// event. This is important as we don't want watchers of
 	// System.Flow.Completion to attempt to open the collection before
 	// everything is written.
 	completer *utils.Completer
@@ -52,7 +50,7 @@ type ClientFlowRunner struct {
 
 	// If the flow is complete we send a completion message to the
 	// master.
-	flow_completion_messages []*ordereddict.Dict
+	flow_completion_messages []*flows_proto.ArtifactCollectorContext
 
 	upload_completion_messages []*ordereddict.Dict
 }
@@ -66,8 +64,7 @@ func NewFlowRunner(
 	}
 
 	// Wait for completion until Close() is called.
-	result.completer = utils.NewCompleter(result.Complete)
-	result.closer = result.completer.GetCompletionFunc()
+	result.completer, result.closer = utils.NewCompleter(result.Complete)
 	return result
 }
 
@@ -75,14 +72,8 @@ func NewFlowRunner(
 // complete and data becomes visible.
 func (self *ClientFlowRunner) Complete() {
 	if len(self.flow_completion_messages) > 0 {
-		journal, err := services.GetJournal(self.config_obj)
-		if err != nil {
-			return
-		}
-
-		for _, row := range self.flow_completion_messages {
-			journal.PushRowsToArtifactAsync(self.ctx,
-				self.config_obj, row, "System.Flow.Completion")
+		for _, flow := range self.flow_completion_messages {
+			SendFlowCompletion(self.ctx, self.config_obj, flow)
 		}
 	}
 
@@ -93,8 +84,12 @@ func (self *ClientFlowRunner) Complete() {
 		}
 
 		for _, row := range self.upload_completion_messages {
-			journal.PushRowsToArtifactAsync(self.ctx, self.config_obj,
-				row, "System.Upload.Completion")
+			client_id, _ := row.GetString("ClientId")
+			journal.PushRowsToArtifactAsync(self.ctx,
+				self.config_obj, row,
+				artifact_paths.UPLOAD_COMPLETION.
+					WithSuperUser().WithFrom(client_id).
+					WithClientId(client_id))
 		}
 	}
 }
@@ -106,15 +101,18 @@ func (self *ClientFlowRunner) ProcessMonitoringMessage(
 	client_id := msg.Source
 
 	if msg.VQLResponse != nil && msg.VQLResponse.Query != nil {
-		err := self.MonitoringVQLResponse(ctx, client_id, flow_id, msg.VQLResponse)
+		err := self.MonitoringVQLResponse(
+			ctx, client_id, flow_id, msg.VQLResponse)
 		if err != nil {
 			return fmt.Errorf("MonitoringVQLResponse: %w", err)
 		}
-		return self.maybeProcessClientInfo(ctx, client_id, msg.VQLResponse)
+		return self.maybeProcessClientInfo(
+			ctx, client_id, msg.VQLResponse)
 	}
 
 	if msg.LogMessage != nil {
-		err := self.MonitoringLogMessage(ctx, client_id, flow_id, msg.LogMessage)
+		err := self.MonitoringLogMessage(ctx,
+			client_id, flow_id, msg.LogMessage)
 		if err != nil {
 			return fmt.Errorf("MonitoringLogMessage: %w", err)
 		}
@@ -147,11 +145,9 @@ func (self *ClientFlowRunner) MonitoringLogMessage(
 		return nil
 	}
 
-	log_path_manager, err := artifact_paths.NewArtifactLogPathManager(ctx,
-		self.config_obj, client_id, flow_id, artifact_name)
-	if err != nil {
-		return err
-	}
+	log_path_manager := artifact_paths.NewArtifactLogPathManagerWithMode(
+		self.config_obj, client_id, flow_id, artifact_name,
+		artifact_modes.MODE_CLIENT_EVENT)
 
 	// Write the logs asynchronously
 	rs_writer, err := result_sets.NewTimedResultSetWriter(
@@ -166,7 +162,6 @@ func (self *ClientFlowRunner) MonitoringLogMessage(
 	payload := artifacts.DeobfuscateString(self.config_obj, response.Jsonl)
 
 	rs_writer.WriteJSONL([]byte(payload), int(response.NumberOfRows))
-
 	if response.Level == logging.ALERT {
 		return self.processMonitoringAlert(ctx, client_id, artifact_name, response)
 	}
@@ -205,7 +200,10 @@ func (self *ClientFlowRunner) processMonitoringAlert(
 		return err
 	}
 	return journal.PushJsonlToArtifact(ctx, self.config_obj,
-		serialized, 1, "Server.Internal.Alerts", "server", "")
+		serialized, 1,
+		artifact_paths.ALERT_QUEUE.
+			WithFrom(client_id).
+			WithSuperUser())
 }
 
 func (self *ClientFlowRunner) MonitoringVQLResponse(
@@ -229,6 +227,14 @@ func (self *ClientFlowRunner) MonitoringVQLResponse(
 		return nil
 	}
 
+	// Validate the query_name as a valid artifact name
+	err := utils.ValidateArtifactNameAndSource(query_name)
+	if err != nil {
+		logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
+		logger.Error("Rejected MonitoringVQLResponse for invalid artifact: %v", query_name)
+		return err
+	}
+
 	journal, err := services.GetJournal(self.config_obj)
 	if err != nil {
 		return err
@@ -239,9 +245,22 @@ func (self *ClientFlowRunner) MonitoringVQLResponse(
 	data := json.AppendJsonlItem(
 		[]byte(response.JSONLResponse), "ClientId", client_id)
 
+	opts := services.JournalOptions{
+		ArtifactName: query_name,
+		ClientId:     client_id,
+		FlowId:       flow_id,
+		Username:     client_id,
+		From:         client_id,
+		ArtifactType: artifact_modes.MODE_CLIENT_EVENT,
+	}
+
+	queue, ok := artifact_paths.GetWellKnownQueue(query_name)
+	if ok && queue.EventFilter != nil {
+		opts.EventFilter = queue.EventFilter
+	}
+
 	return journal.PushJsonlToArtifact(ctx,
-		self.config_obj, data, int(response.TotalRows),
-		query_name, client_id, flow_id)
+		self.config_obj, data, int(response.TotalRows), opts)
 }
 
 func (self *ClientFlowRunner) removeInflightChecks(
@@ -255,7 +274,8 @@ func (self *ClientFlowRunner) removeInflightChecks(
 		ordereddict.NewDict().
 			Set("ClientId", client_id).
 			Set("ClearFlows", true),
-		"Server.Internal.ClientScheduled")
+		artifact_paths.CLIENT_INFO_SCHEDULED.
+			WithSuperUser().WithFrom(client_id))
 
 	// Update the client's in flight flow tracker on the local system
 	// as well. This helps to update this record ASAP before waiting
@@ -268,7 +288,7 @@ func (self *ClientFlowRunner) removeInflightChecks(
 	return client_info_manager.Modify(ctx, client_id,
 		func(client_info *services.ClientInfo) (*services.ClientInfo, error) {
 			if client_info == nil {
-				client_info = &services.ClientInfo{}
+				client_info = &services.ClientInfo{ClientInfo: &actions_proto.ClientInfo{}}
 				client_info.ClientId = client_id
 			}
 
@@ -280,16 +300,16 @@ func (self *ClientFlowRunner) removeInflightChecks(
 func (self *ClientFlowRunner) ProcessSingleMessage(
 	ctx context.Context, msg *crypto_proto.VeloMessage) error {
 
-	flow_id := msg.SessionId
+	flow_id, child_flow_id := utils.SplitSessionIdToParentAndChild(msg.SessionId)
 	client_id := msg.Source
 
 	if flow_id == constants.MONITORING_WELL_KNOWN_FLOW {
 		return self.ProcessMonitoringMessage(ctx, msg)
 	}
 
-	// This response can only happen when an error occured to the flow
+	// This response can only happen when an error occurred to the flow
 	// status request. This means this old client does not support the
-	// new check. We remove all inflight checks.
+	// new check. We remove all in-flight checks.
 	if flow_id == constants.STATUS_CHECK_WELL_KNOWN_FLOW {
 		return self.removeInflightChecks(ctx, client_id)
 	}
@@ -301,7 +321,8 @@ func (self *ClientFlowRunner) ProcessSingleMessage(
 	}
 
 	if msg.LogMessage != nil {
-		err := self.LogMessage(ctx, client_id, flow_id, msg.LogMessage)
+		err := self.LogMessage(
+			ctx, client_id, flow_id, child_flow_id, msg.LogMessage)
 		if err != nil {
 			return fmt.Errorf("LogMessage: %w", err)
 		}
@@ -309,7 +330,8 @@ func (self *ClientFlowRunner) ProcessSingleMessage(
 	}
 
 	if msg.VQLResponse != nil {
-		err := self.VQLResponse(ctx, client_id, flow_id, msg.VQLResponse)
+		err := self.VQLResponse(
+			ctx, client_id, flow_id, child_flow_id, msg.VQLResponse)
 		if err != nil {
 			return fmt.Errorf("VQLResponse: %w", err)
 		}
@@ -317,7 +339,8 @@ func (self *ClientFlowRunner) ProcessSingleMessage(
 	}
 
 	if msg.FlowStats != nil {
-		err := self.FlowStats(ctx, client_id, flow_id, msg.FlowStats)
+		err := self.FlowStats(
+			ctx, client_id, flow_id, child_flow_id, msg.FlowStats)
 		if err != nil {
 			return fmt.Errorf("FlowStats: %w", err)
 		}
@@ -330,6 +353,27 @@ func (self *ClientFlowRunner) ProcessSingleMessage(
 			return fmt.Errorf("FileBuffer: %w", err)
 		}
 		return nil
+	}
+
+	if msg.UploadTransaction != nil {
+		err := self.UploadTransaction(ctx, client_id, flow_id, msg.UploadTransaction)
+		if err != nil {
+			return fmt.Errorf("UploadTransaction: %w", err)
+		}
+		return nil
+	}
+
+	// Modern clients send this for every message.
+	if msg.ForemanCheckin != nil {
+		// Do some housekeeping with the client
+		err := CheckClientStatus(ctx, self.config_obj,
+			client_id,
+			msg.ForemanCheckin.LastHuntTimestamp,
+			msg.ForemanCheckin.LastEventTableVersion)
+		if err != nil {
+			logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
+			logger.Error("ForemanCheckin for client %v: %v", client_id, err)
+		}
 	}
 
 	return nil
@@ -373,8 +417,16 @@ func (self *ClientFlowRunner) FileBuffer(
 		}
 	}
 
-	// Write the actual data to the file.
-	_, err = fd.Write(file_buffer.Data)
+	if file_buffer.UncompressedLength > 0 {
+		_, err = fd.WriteCompressed(file_buffer.Data,
+			file_buffer.Offset,
+			int(file_buffer.UncompressedLength))
+
+	} else {
+		// Write the actual data to the file.
+		_, err = fd.Write(file_buffer.Data)
+	}
+
 	if err != nil {
 		logger.Error("While writing to %v: %v",
 			file_path_manager.Path().AsClientPath(), err)
@@ -398,7 +450,7 @@ func (self *ClientFlowRunner) FileBuffer(
 				Set("Size", file_buffer.Size).
 				Set("UploadedSize", file_buffer.StoredSize))
 
-		// Write the upload to the uplod metadata
+		// Write the upload to the upload metadata
 		rs_writer, err := result_sets.NewResultSetWriter(
 			file_store_factory, flow_path_manager.UploadMetadata(),
 			json.DefaultEncOpts(),
@@ -407,7 +459,6 @@ func (self *ClientFlowRunner) FileBuffer(
 		if err != nil {
 			return err
 		}
-
 		defer rs_writer.Close()
 
 		rs_writer.Write(ordereddict.NewDict().
@@ -462,13 +513,96 @@ func (self *ClientFlowRunner) FileBuffer(
 	return nil
 }
 
+func (self *ClientFlowRunner) UploadTransaction(
+	ctx context.Context, client_id, flow_id string,
+	transaction *actions_proto.UploadTransaction) error {
+
+	file_store_factory := file_store.GetFileStore(self.config_obj)
+
+	flow_path_manager := paths.NewFlowPathManager(client_id, flow_id)
+
+	rs_writer, err := result_sets.NewResultSetWriter(
+		file_store_factory, flow_path_manager.UploadTransactions(),
+		json.DefaultEncOpts(),
+		self.completer.GetCompletionFunc(),
+		result_sets.AppendMode)
+	if err != nil {
+		return err
+	}
+
+	defer rs_writer.Close()
+
+	rs_writer.Write(json.ConvertProtoToOrderedDict(transaction))
+
+	return nil
+}
+
 func (self *ClientFlowRunner) Close(ctx context.Context) {
 	self.closer()
 }
 
-func (self *ClientFlowRunner) FlowStats(
+// If the client does not know about the flow, we need to terminate
+// the existing flow. This is a bit slower as we need to open the flow
+// for reading.
+func (self *ClientFlowRunner) handleUnknwonFlow(
 	ctx context.Context, client_id, flow_id string,
 	msg *crypto_proto.FlowStats) error {
+
+	if len(msg.QueryStatus) == 0 {
+		return nil
+	}
+
+	launcher_service, err := services.GetLauncher(self.config_obj)
+	if err != nil {
+		return err
+	}
+
+	// If we don't know anything about the flow, ignore it.
+	collection_context, err := launcher_service.Storage().LoadCollectionContext(
+		ctx, self.config_obj, client_id, flow_id,
+
+		// We don't care about the request since it is immutable.
+		services.GetFlowOptions{})
+	if err != nil {
+		return nil
+	}
+
+	// Mark all the stats as terminated if they are still running.
+	if len(collection_context.QueryStats) == 0 {
+		collection_context.QueryStats = append(
+			collection_context.QueryStats, msg.QueryStatus...)
+	} else {
+		for _, s := range collection_context.QueryStats {
+			if s.Status == crypto_proto.VeloStatus_PROGRESS {
+				s.Status = msg.QueryStatus[0].Status
+				s.ErrorMessage = msg.QueryStatus[0].ErrorMessage
+			}
+		}
+	}
+
+	// Update the flow.
+	return launcher_service.Storage().WriteFlow(
+		ctx, self.config_obj,
+		collection_context,
+
+		// Request was not modified, don't touch it.
+		services.GetFlowOptions{},
+		utils.BackgroundWriter)
+}
+
+func (self *ClientFlowRunner) FlowStats(
+	ctx context.Context, client_id, flow_id, child_flow_id string,
+	msg *crypto_proto.FlowStats) error {
+
+	if msg.FlowComplete && len(msg.QueryStatus) == 1 {
+		stats := msg.QueryStatus[0]
+		if stats.Status == crypto_proto.VeloStatus_UNKNOWN_FLOW ||
+
+			// Backwards compatibility
+			strings.HasPrefix(stats.ErrorMessage, "Flow not known") {
+			return self.handleUnknwonFlow(ctx, client_id, flow_id, msg)
+		}
+	}
 
 	// Write a partial ArtifactCollectorContext protobuf containing
 	// all the dynamic fields
@@ -479,6 +613,7 @@ func (self *ClientFlowRunner) FlowStats(
 		TotalExpectedUploadedBytes: msg.TotalExpectedUploadedBytes,
 		TotalUploadedBytes:         msg.TotalUploadedBytes,
 		TotalCollectedRows:         msg.TotalCollectedRows,
+		TransactionsOutstanding:    msg.TransactionsOutstanding,
 		TotalLogs:                  msg.TotalLogs,
 		ActiveTime:                 msg.Timestamp,
 		QueryStats:                 msg.QueryStatus,
@@ -495,18 +630,16 @@ func (self *ClientFlowRunner) FlowStats(
 	// Recompose the flow context from the QueryStats
 	launcher.UpdateFlowStats(stats)
 
-	// Store the updated flow object in the datastore
-	flow_path_manager := paths.NewFlowPathManager(client_id, flow_id)
-	db, err := datastore.GetDB(self.config_obj)
+	launcher_service, err := services.GetLauncher(self.config_obj)
 	if err != nil {
-		return err
+		return nil
 	}
 
-	// Just a blind write will eventually hit the disk.
-	err = db.SetSubjectWithCompletion(self.config_obj,
-		flow_path_manager.Stats(), stats, nil)
-	if err != nil {
-		return err
+	// If doing completion write, register with completer so flow
+	// finished msg is not sent until record is fully written to disk
+	completion := utils.BackgroundWriter
+	if msg.FlowComplete {
+		completion = self.completer.GetCompletionFunc()
 	}
 
 	// Update the client's in flight flow tracker.
@@ -518,19 +651,12 @@ func (self *ClientFlowRunner) FlowStats(
 	// If this is the final response, then we will notify a flow
 	// completion.
 	if msg.FlowComplete {
-		self.flow_completion_messages = append(self.flow_completion_messages,
-			ordereddict.NewDict().
-				Set("Timestamp", time.Now().UTC().Unix()).
-				Set("Flow", stats).
-				Set("FlowId", flow_id).
-				Set("ClientId", client_id))
-
 		// Immediately remove this flow from the local InFlightFlows
-		// so we dont schedule it again.
-		return client_info_manager.Modify(ctx, client_id,
+		// so we don't schedule it again.
+		err := client_info_manager.Modify(ctx, client_id,
 			func(client_info *services.ClientInfo) (*services.ClientInfo, error) {
 				if client_info == nil {
-					client_info = &services.ClientInfo{}
+					client_info = &services.ClientInfo{ClientInfo: &actions_proto.ClientInfo{}}
 					client_info.ClientId = client_id
 				}
 
@@ -538,17 +664,59 @@ func (self *ClientFlowRunner) FlowStats(
 					client_info.InFlightFlows = make(map[string]int64)
 				}
 
+				_, pres := client_info.InFlightFlows[flow_id]
+				if !pres {
+					return client_info, utils.NotFoundError
+				}
+
 				// Update the timestamp that we last received a stats
 				// update from this flow.
 				delete(client_info.InFlightFlows, flow_id)
 				return client_info, nil
 			})
+
+		// We have no idea about this flow - we need to check more closely.
+		if utils.IsNotFound(err) {
+			// Slow path - normally the flow will already be in the
+			// InFlightFlows so most of the time this wont
+			// happen. However, if the flow is unexpected we need to
+			// load the collection from the datastore and check it
+			// more closely.
+			launcher, err := services.GetLauncher(self.config_obj)
+			if err != nil {
+				return err
+			}
+
+			flow_context, err := launcher.Storage().LoadCollectionContext(
+				ctx, self.config_obj, client_id, flow_id,
+				services.GetFlowOptions{})
+			if err != nil {
+				return err
+			}
+
+			// If the flow is already done, do not send the Completion
+			// message again!
+			if flow_context.State == flows_proto.ArtifactCollectorContext_ERROR ||
+				flow_context.State == flows_proto.ArtifactCollectorContext_FINISHED {
+				return nil
+			}
+		}
+
+		self.flow_completion_messages = append(self.flow_completion_messages, stats)
+
+		return launcher_service.Storage().WriteFlowStats(
+			ctx, self.config_obj, stats, completion)
+	}
+
+	err = launcher_service.Storage().WriteFlowStats(ctx, self.config_obj, stats, completion)
+	if err != nil {
+		return err
 	}
 
 	return client_info_manager.Modify(ctx, client_id,
 		func(client_info *services.ClientInfo) (*services.ClientInfo, error) {
 			if client_info == nil {
-				client_info = &services.ClientInfo{}
+				client_info = &services.ClientInfo{ClientInfo: &actions_proto.ClientInfo{}}
 				client_info.ClientId = client_id
 			}
 
@@ -564,10 +732,11 @@ func (self *ClientFlowRunner) FlowStats(
 }
 
 func (self *ClientFlowRunner) VQLResponse(
-	ctx context.Context, client_id, flow_id string,
+	ctx context.Context, client_id, flow_id, child_flow_id string,
 	response *actions_proto.VQLResponse) error {
 
-	if response == nil || response.Query == nil || response.Query.Name == "" {
+	if response == nil || response.Query == nil ||
+		response.Query.Name == "" {
 		return nil
 	}
 
@@ -576,16 +745,30 @@ func (self *ClientFlowRunner) VQLResponse(
 		return err
 	}
 
-	if response.Query.Name == "" ||
-		strings.HasPrefix(response.Query.Name, "$") {
+	query_name := response.Query.Name
+
+	// Ignore empty responses or ones that do not deobfuscate.
+	if query_name == "" ||
+		strings.HasPrefix(query_name, "$") {
 		return nil
 	}
 
-	path_manager, err := artifact_paths.NewArtifactPathManager(ctx,
-		self.config_obj, client_id, flow_id, response.Query.Name)
+	// Validate the query_name as a valid artifact name
+	err = utils.ValidateArtifactNameAndSource(query_name)
 	if err != nil {
+		logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
+		logger.Error("Rejected MonitoringVQLResponse for invalid artifact: %v", query_name)
 		return err
 	}
+
+	// Allow results to be written from artifacts that are not
+	// necessarily registered in the repository. This can happen when
+	// an artifact is deleted - the original request names the
+	// artifact while the flow is still in flight but it may not exist
+	// currently.
+	path_manager := artifact_paths.NewArtifactPathManagerWithMode(
+		self.config_obj, client_id, flow_id, response.Query.Name,
+		artifact_modes.MODE_CLIENT)
 
 	file_store_factory := file_store.GetFileStore(self.config_obj)
 	rs_writer, err := result_sets.NewResultSetWriter(
@@ -607,7 +790,7 @@ func (self *ClientFlowRunner) VQLResponse(
 		// = 0 but Part > 0 - which means we must ignore QueryStartRow
 		// and NOT set the start row.
 
-	} else {
+	} else if child_flow_id == "" {
 		// Modern clients set the start row properly. We can check it
 		// against the result set index to ensure these rows are
 		// appended at the correct index in the result set.
@@ -617,18 +800,40 @@ func (self *ClientFlowRunner) VQLResponse(
 			// retransmitted - Just drop it on the floor.
 			return err
 		}
+
+	} else {
+		// This flow is a child flow of an existing flow. This allows
+		// it to append results so we turn off retransmission
+		// protections.
+		err := rs_writer.SetStartRow(rs_writer.TotalRows())
+		if err != nil {
+			// Something is wrong - the packet may have been
+			// retransmitted - Just drop it on the floor.
+			return err
+		}
+
+		response.ByteOffset = uint64(rs_writer.TotalBytes())
 	}
 
-	rs_writer.WriteJSONL(
-		[]byte(response.JSONLResponse), response.TotalRows)
+	if response.UncompressedSize > 0 {
+		err = rs_writer.WriteCompressedJSONL(
+			response.CompressedJsonResponse,
+			response.ByteOffset, int(response.UncompressedSize),
+			response.TotalRows)
 
-	return nil
+	} else {
+		err = rs_writer.WriteJSONL(
+			[]byte(response.JSONLResponse), response.TotalRows)
+	}
+
+	return err
 }
 
 type log_message struct {
 	Message string `json:"message"`
 }
 
+// Process and alert sent from regular flow collections.
 func (self *ClientFlowRunner) processAlert(
 	ctx context.Context, client_id, flow_id string,
 	msg *crypto_proto.LogMessage) error {
@@ -659,11 +864,14 @@ func (self *ClientFlowRunner) processAlert(
 		return err
 	}
 	return journal.PushJsonlToArtifact(ctx, self.config_obj,
-		serialized, 1, "Server.Internal.Alerts", "server", "")
+		serialized, 1,
+		artifact_paths.ALERT_QUEUE.
+			WithFrom(client_id).
+			WithSuperUser())
 }
 
 func (self *ClientFlowRunner) LogMessage(
-	ctx context.Context, client_id, flow_id string,
+	ctx context.Context, client_id, flow_id, child_flow_id string,
 	msg *crypto_proto.LogMessage) error {
 
 	flow_path_manager := paths.NewFlowPathManager(client_id, flow_id).Log()
@@ -679,29 +887,29 @@ func (self *ClientFlowRunner) LogMessage(
 	}
 	defer rs_writer.Close()
 
-	rs_writer.SetStartRow(int64(msg.Id))
+	// If this is a child flow, append to the result set's end
+	// otherwise, write at the specified offset.
+	if child_flow_id == "" {
+		_ = rs_writer.SetStartRow(int64(msg.Id))
+
+	} else {
+		_ = rs_writer.SetStartRow(rs_writer.TotalRows())
+	}
 
 	// The JSON payload from the client.
 	payload := artifacts.DeobfuscateString(self.config_obj, msg.Jsonl)
 
-	rs_writer.WriteJSONL([]byte(payload), uint64(msg.NumberOfRows))
+	err = rs_writer.WriteJSONL([]byte(payload), uint64(msg.NumberOfRows))
 
 	if msg.Level == logging.ALERT {
-		return self.processAlert(ctx, client_id, flow_id, msg)
+		err = self.processAlert(ctx, client_id, flow_id, msg)
 	}
 
-	return nil
+	return err
 }
 
 func (self *ClientFlowRunner) ProcessMessages(ctx context.Context,
 	message_info *crypto.MessageInfo) error {
-
-	// Do some housekeeping with the client
-	err := CheckClientStatus(ctx, self.config_obj, message_info.Source)
-	if err != nil {
-		logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
-		logger.Error("ForemanCheckin for client %v: %v", message_info.Source, err)
-	}
 
 	return message_info.IterateJobs(ctx, self.config_obj, self.ProcessSingleMessage)
 }

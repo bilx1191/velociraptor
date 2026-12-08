@@ -70,14 +70,18 @@ class EventTableLabelGroup extends React.Component {
     };
 
     // Build the label suggestion list:
-    // 1. First up is the All label targetting all endpoints.
-    // 2. Next at the top is the labels already targetted
+    // 1. First up is the All label targeting all endpoints.
+    // 2. Next at the top is the labels already targeted
     // 3. Following are all the other labels.
     createSuggestionList = () => {
         let existing_labels = [];
         let seen = {};
 
         let make_label = (label, table) => {
+            if (_.isEmpty(table)) {
+                return;
+            }
+
             let length = table.artifacts && table.artifacts.length;
             length = length || 0;
 

@@ -1,10 +1,12 @@
+//go:build aws
+// +build aws
+
 /* An accessor for an S3 bucket */
 
 package s3
 
 import (
 	"context"
-	"os"
 	"strings"
 	"sync"
 
@@ -16,8 +18,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"www.velocidex.com/golang/velociraptor/accessors"
 	"www.velocidex.com/golang/velociraptor/acls"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/utils"
-	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
 )
 
@@ -45,17 +47,22 @@ func (self RawS3SystemAccessor) ParsePath(path string) (*accessors.OSPath, error
 func (self RawS3SystemAccessor) New(scope vfilter.Scope) (
 	accessors.FileSystemAccessor, error) {
 
-	// Check we have permission to open files.
-	err := vql_subsystem.CheckAccess(scope, acls.FILESYSTEM_READ)
-	if err != nil {
-		return nil, err
-	}
-
 	result := &RawS3SystemAccessor{
 		ctx:   context.TODO(),
 		scope: scope,
 	}
 	return result, nil
+}
+
+func (self RawS3SystemAccessor) Describe() *accessors.AccessorDescriptor {
+	return &accessors.AccessorDescriptor{
+		Name:        "s3",
+		Description: `Allows access to S3 buckets.`,
+		Permissions: []acls.ACL_PERMISSION{acls.NETWORK},
+		ScopeVar:    constants.S3_CREDENTIALS,
+		ArgType:     S3AcccessorArgs{},
+		CallSite:    accessors.NewCallSite(),
+	}
 }
 
 func (self RawS3SystemAccessor) ReadDir(
@@ -165,7 +172,7 @@ func (self RawS3SystemAccessor) ReadDirWithOSPath(
 
 func getBucketAndKey(path *accessors.OSPath) (string, string, error) {
 	if len(path.Components) == 0 {
-		return "", "", os.ErrNotExist
+		return "", "", utils.NotFoundError
 	}
 
 	bucket := path.Components[0]
@@ -254,11 +261,10 @@ func (self RawS3SystemAccessor) LstatWithOSPath(
 }
 
 func init() {
-	accessors.Register("s3", &RawS3SystemAccessor{},
-		`Allows access to S3 buckets.`)
+	accessors.Register(&RawS3SystemAccessor{})
 }
 
-// Set the page size for tests. Normally we dont need to adjust this
+// Set the page size for tests. Normally we don't need to adjust this
 // at all. Used in tests.
 func SetPageSize(size int32) {
 	mu.Lock()

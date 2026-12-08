@@ -61,18 +61,18 @@ import (
 	"github.com/Velocidex/ordereddict"
 	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
+	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
-	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/services/journal"
 	"www.velocidex.com/golang/velociraptor/utils"
 	"www.velocidex.com/golang/velociraptor/vql/acl_managers"
 	"www.velocidex.com/golang/vfilter"
-	"www.velocidex.com/golang/vfilter/arg_parser"
 )
 
 var (
@@ -82,23 +82,23 @@ var (
 // This is the record that will be sent by the foreman to the hunt
 // manager.
 type ParticipationRecord struct {
-	HuntId    string `vfilter:"required,field=HuntId"`
-	ClientId  string `vfilter:"required,field=ClientId"`
-	Fqdn      string `vfilter:"optional,field=Fqdn"`
-	FlowId    string `vfilter:"optional,field=FlowId"`
-	Override  bool   `vfilter:"optional,field=Override"`
-	Timestamp uint64 `vfilter:"optional,field=Timestamp"`
-	TS        uint64 `vfilter:"optional,field=_ts"`
+	HuntId    string `json:"HuntId"`
+	ClientId  string `json:"ClientId"`
+	Fqdn      string `json:"Fqdn"`
+	FlowId    string `json:"FlowId"`
+	Override  bool   `json:"Override"`
+	Timestamp uint64 `json:"Timestamp"`
+	TS        uint64 `json:"_ts"`
 
 	// Deprecated
-	Participate bool `vfilter:"optional,field=Participate"`
+	Participate bool `json:"Participate"`
 }
 
 type HuntManager struct {
 	scope vfilter.Scope
 
 	// Limits how quickly we schedule hunts. Should be fast enough
-	// to be reasoable without overloading frontends
+	// to be reasonable without overloading frontends
 	limiter *rate.Limiter
 }
 
@@ -112,37 +112,41 @@ func (self *HuntManager) Start(
 		config_obj.Frontend.Resources.NotificationsPerSecond)
 
 	err := journal.WatchQueueWithCB(ctx, config_obj, wg,
-		"Server.Internal.HuntModification",
-		"HuntManager",
-		self.ProcessMutation)
+		artifacts.HUNT_MODIFICATIONS,
+		"HuntManager", self.ProcessMutation)
 	if err != nil {
 		return err
 	}
 
 	err = journal.WatchQueueWithCB(ctx, config_obj, wg,
-		"System.Hunt.Participation",
-		"HuntManager",
-		self.ProcessParticipation)
+		artifacts.HUNT_PARTICIPATION,
+		"HuntManager", self.ProcessParticipation)
 	if err != nil {
 		return err
 	}
 
 	err = journal.WatchQueueWithCB(ctx, config_obj, wg,
-		"Server.Internal.Label", "HuntManager",
-		self.ProcessLabelChange)
+		artifacts.LABEL_QUEUE, "HuntManager", self.ProcessLabelChange)
 	if err != nil {
 		return err
 	}
 
 	err = journal.WatchQueueWithCB(ctx, config_obj, wg,
-		"Server.Internal.Interrogation", "HuntManager",
+		artifacts.CLIENT_METADATA_MODIFICATION, "HuntManager",
+		self.ProcessMetadataChange)
+	if err != nil {
+		return err
+	}
+
+	err = journal.WatchQueueWithCB(ctx, config_obj, wg,
+		artifacts.INTERROGATION_QUEUE, "HuntManager",
 		self.ProcessInterrogation)
 	if err != nil {
 		return err
 	}
 
 	err = journal.WatchQueueWithCB(ctx, config_obj, wg,
-		"System.Flow.Completion", "HuntManager",
+		artifacts.FLOW_COMPLETION, "HuntManager",
 		self.ProcessFlowCompletion)
 	return err
 }
@@ -164,12 +168,25 @@ func (self *HuntManager) ProcessInterrogation(
 		return errors.New("ClientId not found")
 	}
 
+	client_info_manager, err := services.GetClientInfoManager(config_obj)
+	if err != nil {
+		return err
+	}
+
+	// Hunts only run on clients.
+	err = client_info_manager.ValidateClientId(
+		client_id, !services.SERVER_OK)
+	if err != nil {
+		return err
+	}
+
 	return self.participateInRunningHunts(ctx, config_obj, client_id,
 		// When a new client is interrogated, it can only really
-		// affect hunts with OS conditions.
+		// affect hunts with OS or hostname conditions.
 		func(hunt *api_proto.Hunt) bool {
 			return hunt.Condition != nil &&
-				hunt.Condition.GetOs() != nil
+				(hunt.Condition.GetOs() != nil ||
+					hunt.Condition.HostnameRegex != "")
 		})
 }
 
@@ -187,14 +204,10 @@ func (self *HuntManager) ProcessFlowCompletion(
 		return nil
 	}
 
-	flow, ok := flow_any.(*flows_proto.ArtifactCollectorContext)
-	if !ok || flow == nil {
-		serialized, err := json.Marshal(flow_any)
-		if err != nil {
-			return err
-		}
-		flow = &flows_proto.ArtifactCollectorContext{}
-		err = json.Unmarshal(serialized, flow)
+	flow_obj, ok := flow_any.(*flows_proto.ArtifactCollectorContext)
+	if !ok || flow_obj == nil {
+		flow_obj = &flows_proto.ArtifactCollectorContext{}
+		err := utils.ParseIntoProtobuf(flow_any, flow_obj)
 		if err != nil {
 			return err
 		}
@@ -219,19 +232,22 @@ func (self *HuntManager) ProcessFlowCompletion(
 	// manipulation.
 	mutation := &api_proto.HuntMutation{
 		HuntId: hunt_id,
-		Stats:  &api_proto.HuntStats{},
+		Stats: &api_proto.HuntStats{
+			// All completions increment this counter.
+			TotalClientsWithResults: 1,
+			TotalUploadedBytes:      flow_obj.TotalUploadedBytes,
+			TotalCollectedRows:      flow_obj.TotalCollectedRows,
+			TotalFinishedClients:    1,
+		},
 	}
 
-	// All completions increment this counter.
-	mutation.Stats.TotalClientsWithResults = 1
-
 	// Only errored completions increment this one.
-	if flow.State == flows_proto.ArtifactCollectorContext_ERROR {
+	if flow_obj.State == flows_proto.ArtifactCollectorContext_ERROR {
 		mutation.Stats.TotalClientsWithErrors = 1
 	}
 
 	// The minion hunt dispatcher does not actually care about flow
-	// status, so we dont bother broadcasting a mutation for them. We
+	// status, so we don't bother broadcasting a mutation for them. We
 	// only need to update the local hunt dispatcher on the master
 	// node which will flush to disk eventually.
 	err := self.processMutation(ctx, config_obj, mutation)
@@ -247,12 +263,12 @@ func (self *HuntManager) ProcessFlowCompletion(
 	path_manager := paths.NewHuntPathManager(hunt_id)
 	return journal.AppendToResultSet(config_obj, path_manager.ClientErrors(),
 		[]*ordereddict.Dict{ordereddict.NewDict().
-			Set("ClientId", flow.ClientId).
-			Set("FlowId", flow.SessionId).
-			Set("StartTime", time.Unix(0, int64(flow.StartTime*1000))).
-			Set("EndTime", time.Unix(0, int64(flow.ActiveTime*1000))).
-			Set("Status", flow.State.String()).
-			Set("Error", flow.Status)}, services.JournalOptions{})
+			Set("ClientId", flow_obj.ClientId).
+			Set("FlowId", flow_obj.SessionId).
+			Set("StartTime", time.Unix(0, int64(flow_obj.StartTime*1000))).
+			Set("EndTime", time.Unix(0, int64(flow_obj.ActiveTime*1000))).
+			Set("Status", flow_obj.State.String()).
+			Set("Error", flow_obj.Status)}, services.JournalOptions{})
 }
 
 // When a label is changed we check all the active hunts to see if any
@@ -282,6 +298,37 @@ func (self *HuntManager) ProcessLabelChange(
 		})
 }
 
+// When the metadata of a client changes, the client may now match
+// hunts with metadata conditions.
+func (self *HuntManager) ProcessMetadataChange(
+	ctx context.Context,
+	config_obj *config_proto.Config,
+	row *ordereddict.Dict) error {
+
+	client_id, pres := row.GetString("client_id")
+	if !pres {
+		return nil
+	}
+
+	client_info_manager, err := services.GetClientInfoManager(config_obj)
+	if err != nil {
+		return err
+	}
+
+	// The server has metadata too, but hunts only run on clients.
+	err = client_info_manager.ValidateClientId(
+		client_id, !services.SERVER_OK)
+	if err != nil {
+		return nil
+	}
+
+	return self.participateInRunningHunts(ctx, config_obj, client_id,
+		func(hunt *api_proto.Hunt) bool {
+			return hunt.Condition != nil &&
+				len(hunt.Condition.Metadata) > 0
+		})
+}
+
 func (self *HuntManager) participateInRunningHunts(ctx context.Context,
 	config_obj *config_proto.Config, client_id string,
 	should_participate_cb func(hunt *api_proto.Hunt) bool) error {
@@ -297,19 +344,33 @@ func (self *HuntManager) participateInRunningHunts(ctx context.Context,
 		return err
 	}
 
-	return dispatcher.ApplyFuncOnHunts(ctx, services.OnlyRunningHunts,
+	var rows []*ordereddict.Dict
+
+	// Hold the lock on the hunt dispatcher as quickly as possible.
+	err = dispatcher.ApplyFuncOnHunts(ctx, services.OnlyRunningHunts,
+		services.GetHuntOptions{
+			Request: false,
+		},
 		func(hunt *api_proto.Hunt) error {
-			if !should_participate_cb(hunt) {
-				return nil
-			}
-
-			journal.PushRowsToArtifactAsync(ctx, config_obj,
-				ordereddict.NewDict().
+			if should_participate_cb(hunt) {
+				rows = append(rows, ordereddict.NewDict().
 					Set("HuntId", hunt.HuntId).
-					Set("ClientId", client_id), "System.Hunt.Participation")
-
+					Set("ClientId", client_id))
+			}
 			return nil
 		})
+	if err != nil {
+		return err
+	}
+
+	// Now send the messages without the lock.
+	for _, r := range rows {
+		journal.PushRowsToArtifactAsync(ctx, config_obj, r,
+			artifacts.HUNT_PARTICIPATION.
+				WithSuperUser().WithFrom("HuntManager"))
+	}
+
+	return nil
 }
 
 // When a client is found to be missing a hunt, the foreman sends the
@@ -321,7 +382,7 @@ func (self *HuntManager) ProcessParticipation(
 	row *ordereddict.Dict) error {
 
 	// Ignore errors from the callback since they are not really
-	// errors just reasons why the cliet should be ignored. There is
+	// errors just reasons why the client should be ignored. There is
 	// no need to log them.
 	_ = self.ProcessParticipationWithError(ctx, config_obj, row)
 	return nil
@@ -333,21 +394,27 @@ func (self *HuntManager) ProcessParticipationWithError(
 	row *ordereddict.Dict) error {
 
 	participation_row := &ParticipationRecord{}
-	err := arg_parser.ExtractArgsWithContext(
-		ctx, self.scope, row, participation_row)
+	err := utils.ParseIntoStruct(row, participation_row)
 	if err != nil {
 		logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
 		logger.Debug("ProcessParticipation: %v", err)
 		return err
 	}
 
-	// Get some info about the client
-	client_info_manager, err := services.GetClientInfoManager(config_obj)
-	if err != nil {
-		return err
-	}
-
-	client_info, err := client_info_manager.Get(ctx, participation_row.ClientId)
+	// Get some info about the client. The record only holds the
+	// indexed metadata keys, which are the ones a hunt can match.
+	var host_os, hostname, fqdn string
+	metadata := make(map[string]string)
+	_, err = services.GetClientInfoItem(ctx, config_obj, participation_row.ClientId,
+		func(record *actions_proto.ClientInfo) (interface{}, error) {
+			host_os = record.System
+			hostname = record.Hostname
+			fqdn = record.Fqdn
+			for k, v := range record.Metadata {
+				metadata[k] = v
+			}
+			return nil, nil
+		})
 	if err != nil {
 		return fmt.Errorf("hunt_manager: failed to get client %v: %w",
 			participation_row.ClientId, err)
@@ -371,7 +438,13 @@ func (self *HuntManager) ProcessParticipationWithError(
 		return err
 	}
 
-	hunt_obj, pres := dispatcher.GetHunt(ctx, participation_row.HuntId)
+	hunt_obj, pres := dispatcher.GetHunt(ctx,
+		services.GetHuntOptions{
+			// Retrieve the full request as we may need to launch the
+			// flow.
+			Request: true,
+		},
+		participation_row.HuntId)
 	if !pres {
 		return fmt.Errorf("Hunt %v not known", participation_row.HuntId)
 	}
@@ -387,10 +460,25 @@ func (self *HuntManager) ProcessParticipationWithError(
 		hunt_obj.State != api_proto.Hunt_RUNNING {
 		// Hunt is stopped.
 		return fmt.Errorf("Hunt %v is stopped", participation_row.HuntId)
+	}
 
-	} else if !huntMatchesOS(hunt_obj, client_info) {
+	// The client has to pass every condition of the hunt.
+	matcher, err := NewConditionMatcher(hunt_obj.Condition)
+	if err != nil {
+		return fmt.Errorf("Hunt %v: %w", participation_row.HuntId, err)
+	}
+
+	if !matcher.MatchOS(host_os) {
 		// Hunt does not match OS condition
 		return fmt.Errorf("Hunt %v: %v does not match OS condition",
+			participation_row.HuntId, participation_row.ClientId)
+
+	} else if !matcher.MatchHostname(hostname, fqdn) {
+		return fmt.Errorf("Hunt %v: %v does not match hostname condition",
+			participation_row.HuntId, participation_row.ClientId)
+
+	} else if !matcher.MatchMetadata(metadata) {
+		return fmt.Errorf("Hunt %v: %v does not match metadata condition",
 			participation_row.HuntId, participation_row.ClientId)
 
 		// Ignore hunts with label conditions which
@@ -416,7 +504,10 @@ func (self *HuntManager) ProcessParticipationWithError(
 	}
 
 	// Control rate of hunt recruitment to balance server load.
-	self.limiter.Wait(ctx)
+	err = self.limiter.Wait(ctx)
+	if err != nil {
+		return err
+	}
 
 	// Use hunt information to launch the flow against this
 	// client.
@@ -504,32 +595,10 @@ func huntHasExcludeLabel(
 	return true
 }
 
-func huntMatchesOS(hunt_obj *api_proto.Hunt, client_info *services.ClientInfo) bool {
-	if hunt_obj.Condition == nil {
-		return true
-	}
-	os_condition := hunt_obj.Condition.GetOs()
-	if os_condition == nil {
-		return true
-	}
-
-	os := client_info.OS()
-	switch os_condition.Os {
-	case api_proto.HuntOsCondition_WINDOWS:
-		return os == services.Windows
-	case api_proto.HuntOsCondition_LINUX:
-		return os == services.Linux
-	case api_proto.HuntOsCondition_OSX:
-		return os == services.MacOS
-	}
-
-	return true
-}
-
 // Check if we already launched it on this client. We maintain
 // a data store index of all the clients and hunts to be able
 // to quickly check if a certain hunt ran on a particular
-// client. We dont care too much how fast this is because the
+// client. We don't care too much how fast this is because the
 // hunt manager is running as an independent service and not
 // in the critical path.
 func checkHuntRanOnClient(

@@ -2,11 +2,11 @@ package journal
 
 // A replicating journal service replicates all events to the master
 // and receives events from the master node.
-
 import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"time"
@@ -14,7 +14,6 @@ import (
 	"github.com/Velocidex/ordereddict"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
-	"github.com/sirupsen/logrus"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/file_store"
@@ -22,11 +21,11 @@ import (
 	"www.velocidex.com/golang/velociraptor/grpc_client"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/logging"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/result_sets"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
-	"www.velocidex.com/golang/velociraptor/utils/tempfile"
 	utils_tempfile "www.velocidex.com/golang/velociraptor/utils/tempfile"
 )
 
@@ -67,6 +66,8 @@ var (
 type jsonBatch struct {
 	bytes.Buffer
 	row_count int
+
+	opts services.JournalOptions
 }
 
 type ReplicationService struct {
@@ -87,7 +88,7 @@ type ReplicationService struct {
 	retryDuration time.Duration
 
 	// The set of events the master is interested in.
-	masterRegistrations map[string]bool
+	masterRegistrations map[artifact_modes.QueueName]bool
 
 	// Store rows for async push
 	batch map[string]*jsonBatch
@@ -107,11 +108,12 @@ func (self *ReplicationService) SetRetryDuration(duration time.Duration) {
 	self.retryDuration = duration
 }
 
-func (self *ReplicationService) isEventRegistered(artifact string) bool {
+func (self *ReplicationService) isEventRegistered(
+	queue_name artifact_modes.QueueName) bool {
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	ok, pres := self.masterRegistrations[artifact]
+	ok, pres := self.masterRegistrations[queue_name]
 	return pres && ok
 }
 
@@ -150,7 +152,10 @@ func (self *ReplicationService) pumpEventFromBufferFile() error {
 
 			_, err = api_client.PushEvents(self.ctx, event)
 			if err == nil {
-				closer()
+				err := closer()
+				if err != nil {
+					return err
+				}
 				break
 			}
 
@@ -158,15 +163,21 @@ func (self *ReplicationService) pumpEventFromBufferFile() error {
 			// try again later.
 			select {
 			case <-self.ctx.Done():
-				closer()
+				err := closer()
+				if err != nil {
+					return err
+				}
 				return nil
 
 			case <-time.After(utils.Jitter(self.RetryDuration())):
+				err := closer()
+				if err != nil {
+					logger.Error("<red>ReplicationService</> %v", err)
+				}
 			}
-			closer()
+
 		}
 	}
-	return nil
 }
 
 // Periodically flush the batches built up during
@@ -192,12 +203,11 @@ func (self *ReplicationService) startAsyncLoop(
 				self.batch = make(map[string]*jsonBatch)
 				self.mu.Unlock()
 
-				for k, v := range todo {
+				for _, v := range todo {
 					// Ignore errors since there is no way to report
 					// to the caller.
-					self.PushJsonlToArtifact(ctx,
-						config_obj, v.Bytes(), v.row_count, k,
-						"server", "")
+					_ = self.PushJsonlToArtifact(ctx,
+						config_obj, v.Bytes(), v.row_count, v.opts)
 				}
 			}
 		}
@@ -224,7 +234,7 @@ func (self *ReplicationService) Start(
 	self.sender = make(chan *api_proto.PushEventRequest)
 	self.SetRetryDuration(5 * time.Second)
 
-	self.tmpfile, err = tempfile.TempFile("replication")
+	self.tmpfile, err = utils_tempfile.TempFile("replication")
 	if err != nil {
 		return err
 	}
@@ -235,13 +245,25 @@ func (self *ReplicationService) Start(
 		return err
 	}
 
-	go self.pumpEventFromBufferFile()
+	go func() {
+		err := self.pumpEventFromBufferFile()
+		if err != nil {
+			logger := logging.GetLogger(
+				self.config_obj, &logging.FrontendComponent)
+			logger.Error("<red>pumpEventFromBufferFile</>: %v", err)
+		}
+	}()
 
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer self.Close()
+
+			logger := logging.GetLogger(
+				self.config_obj, &logging.FrontendComponent)
+			dedup_logger, closer := utils.NewDeduplicatedLogger(time.Second)
+			defer closer()
 
 			for {
 				select {
@@ -269,6 +291,8 @@ func (self *ReplicationService) Start(
 					timer.ObserveDuration()
 
 					if err != nil {
+						dedup_logger.Log(logger.Error,
+							"Sending event to %v: %v", request.Artifact, err)
 						replicationTotalSendErrors.Inc()
 
 						// Attempt to push the events
@@ -276,7 +300,7 @@ func (self *ReplicationService) Start(
 						// for later delivery.
 						_ = self.Buffer.Enqueue(request)
 					}
-					closer()
+					_ = closer()
 				}
 			}
 		}()
@@ -304,22 +328,17 @@ func (self *ReplicationService) ProcessMasterRegistrations(event *ordereddict.Di
 
 	names, ok := names_any.([]interface{})
 	if ok {
-		// -----
 		self.mu.Lock()
-		self.masterRegistrations = make(map[string]bool)
+		self.masterRegistrations = make(map[artifact_modes.QueueName]bool)
 
 		for _, name := range names {
 			name_str, ok := name.(string)
 			if ok {
-				self.masterRegistrations[name_str] = true
+				queue_name := artifact_modes.QueueName(name_str)
+				self.masterRegistrations[queue_name] = true
 			}
 		}
-		logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
-		logger.WithFields(logrus.Fields{
-			"events": names,
-		}).Info("Master event registrations")
 		self.mu.Unlock()
-		// -----
 	}
 }
 
@@ -327,7 +346,7 @@ func (self *ReplicationService) startMasterRegistrationLoop(
 	ctx context.Context, wg *sync.WaitGroup, config_obj *config_proto.Config) {
 
 	events, cancel := self.Watch(ctx,
-		"Server.Internal.MasterRegistrations", "ReplicationService")
+		artifacts.MASTER_REGISTRATIONS, "ReplicationService")
 
 	wg.Add(1)
 	go func() {
@@ -376,11 +395,9 @@ func (self *ReplicationService) AppendJsonlToResultSet(
 	if err != nil {
 		return err
 	}
+	defer rs_writer.Close()
 
-	rs_writer.WriteJSONL(jsonl, uint64(row_count))
-	rs_writer.Close()
-
-	return nil
+	return rs_writer.WriteJSONL(jsonl, uint64(row_count))
 }
 
 func (self *ReplicationService) AppendToResultSet(
@@ -428,20 +445,27 @@ func (self *ReplicationService) AppendToResultSet(
 
 func (self *ReplicationService) Broadcast(
 	ctx context.Context, config_obj *config_proto.Config,
-	rows []*ordereddict.Dict, artifact, client_id, flows_id string) error {
+	rows []*ordereddict.Dict, opts services.JournalOptions) error {
 
 	return notInitializedError
 }
 
+func getKey(opts services.JournalOptions) string {
+	return opts.Username + ":" + opts.ArtifactName
+}
+
 func (self *ReplicationService) PushRowsToArtifactAsync(
 	ctx context.Context, config_obj *config_proto.Config,
-	row *ordereddict.Dict, artifact string) {
+	row *ordereddict.Dict, opts services.JournalOptions) {
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	queue, pres := self.batch[artifact]
+	key := getKey(opts)
+	queue, pres := self.batch[key]
 	if !pres {
-		queue = &jsonBatch{}
+		queue = &jsonBatch{
+			opts: opts,
+		}
 	}
 
 	serialized, err := row.MarshalJSON()
@@ -449,60 +473,108 @@ func (self *ReplicationService) PushRowsToArtifactAsync(
 		queue.Write(serialized)
 		queue.Write([]byte("\n"))
 	}
-	self.batch[artifact] = queue
+	self.batch[key] = queue
 }
 
 func (self *ReplicationService) pushRowsToLocalQueueManager(
 	ctx context.Context, config_obj *config_proto.Config,
-	rows []*ordereddict.Dict, artifact, client_id, flows_id string) error {
+	rows []*ordereddict.Dict, opts services.JournalOptions) error {
 
-	path_manager, err := artifacts.NewArtifactPathManager(ctx,
-		config_obj, client_id, flows_id, artifact)
+	mode, err := GetArtifactMode(ctx, config_obj, opts)
 	if err != nil {
 		return err
 	}
 
-	// Just a regular artifact, append to the existing result set.
-	if !path_manager.IsEvent() {
+	path_manager := artifacts.NewArtifactPathManagerWithMode(
+		config_obj, opts.ClientId, opts.FlowId, opts.ArtifactName, mode)
+
+	switch mode {
+	// Event artifacts are written directly to the queue manager
+	case artifact_modes.MODE_INTERNAL,
+		artifact_modes.MODE_CLIENT_EVENT,
+		artifact_modes.MODE_SERVER_EVENT:
+		if self == nil || self.qm == nil {
+			return errors.New("Filestore not initialized")
+		}
+
+		err := opts.TagRows(config_obj, rows)
+		if err != nil {
+			return err
+		}
+
+		err = self.qm.PushEventRows(path_manager, rows)
+		if err != nil {
+			return err
+		}
+
+		// On the minions the events must also be replicated to the
+		// master.
+		return nil
+
+		// Real artifacts are written to the filestore.
+	case artifact_modes.MODE_CLIENT,
+		artifact_modes.MODE_SERVER:
 		path, err := path_manager.GetPathForWriting()
 		if err != nil {
 			return err
 		}
 		return self.AppendToResultSet(config_obj, path, rows,
 			services.JournalOptions{})
-	}
-
-	// The Queue manager will manage writing event artifacts to a
-	// timed result set, including multi frontend synchronisation.
-	if self != nil && self.qm != nil {
-		return self.qm.PushEventRows(path_manager, rows)
+	default:
+		return fmt.Errorf("Invalid mode %v for artifact %v",
+			mode, opts.ArtifactName)
 	}
 	return errors.New("Filestore not initialized")
 }
 
 func (self *ReplicationService) pushJsonlToLocalQueueManager(
 	ctx context.Context, config_obj *config_proto.Config,
-	jsonl []byte, row_count int, artifact, client_id, flows_id string) error {
+	jsonl []byte, row_count int, opts services.JournalOptions) error {
 
-	path_manager, err := artifacts.NewArtifactPathManager(ctx,
-		config_obj, client_id, flows_id, artifact)
+	mode, err := GetArtifactMode(ctx, config_obj, opts)
 	if err != nil {
 		return err
 	}
 
-	// Just a regular artifact, append to the existing result set.
-	if !path_manager.IsEvent() {
+	path_manager := artifacts.NewArtifactPathManagerWithMode(
+		config_obj, opts.ClientId, opts.FlowId, opts.ArtifactName, mode)
+
+	switch mode {
+	// Event artifacts are written directly to the queue manager
+	case artifact_modes.MODE_INTERNAL,
+		artifact_modes.MODE_CLIENT_EVENT,
+		artifact_modes.MODE_SERVER_EVENT:
+		if self == nil || self.qm == nil {
+			return errors.New("Filestore not initialized")
+		}
+
+		jsonl, err = opts.TagJsonl(config_obj, jsonl)
+		if err != nil {
+			return err
+		}
+
+		err = self.qm.PushEventJsonl(
+			path_manager, jsonl, row_count)
+		if err != nil {
+			return err
+		}
+
+		// On the minions the events must also be replicated to the
+		// master.
+		return nil
+
+		// Real artifacts are written to the filestore.
+	case artifact_modes.MODE_CLIENT,
+		artifact_modes.MODE_SERVER:
 		path, err := path_manager.GetPathForWriting()
 		if err != nil {
 			return err
 		}
 		return self.AppendJsonlToResultSet(config_obj, path, jsonl, row_count)
-	}
 
-	// The Queue manager will manage writing event artifacts to a
-	// timed result set, including multi frontend synchronisation.
-	if self != nil && self.qm != nil {
-		return self.qm.PushEventJsonl(path_manager, jsonl, row_count)
+	default:
+		return fmt.Errorf("Invalid mode %v for artifact %v",
+			mode, opts.ArtifactName)
 	}
 	return errors.New("Filestore not initialized")
 }
@@ -510,17 +582,16 @@ func (self *ReplicationService) pushJsonlToLocalQueueManager(
 func (self *ReplicationService) PushJsonlToArtifact(
 	ctx context.Context, config_obj *config_proto.Config,
 	jsonl []byte, row_count int,
-	artifact, client_id, flow_id string) error {
+	opts services.JournalOptions) error {
 
 	err := self.pushJsonlToLocalQueueManager(ctx,
-		config_obj, jsonl, row_count, artifact,
-		client_id, flow_id)
+		config_obj, jsonl, row_count, opts)
 	if err != nil {
 		return err
 	}
 
 	// Do not replicate the event if the master does not care about it.
-	if !self.isEventRegistered(artifact) {
+	if !self.isEventRegistered(opts.Queue()) {
 		return nil
 	}
 
@@ -528,17 +599,18 @@ func (self *ReplicationService) PushJsonlToArtifact(
 
 	replicationItemSize.Observe(float64(len(jsonl)))
 	request := &api_proto.PushEventRequest{
-		Artifact: artifact,
-		ClientId: client_id,
-		FlowId:   flow_id,
+		Artifact: opts.ArtifactName,
+		ClientId: opts.ClientId,
+		FlowId:   opts.FlowId,
 		Jsonl:    jsonl,
 		OrgId:    self.config_obj.OrgId,
+		Username: opts.Username,
 	}
 
 	logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
 	logger.Debug("<green>ReplicationService %v</> Sending %v bytes to %v for %v.",
 		services.GetOrgName(config_obj),
-		len(jsonl), artifact, client_id)
+		len(jsonl), opts.ArtifactName, opts.Username)
 
 	// Should not block! If the channel is full we save the event
 	// into the file buffer for later.
@@ -552,7 +624,7 @@ func (self *ReplicationService) PushJsonlToArtifact(
 
 func (self *ReplicationService) PushRowsToArtifact(
 	ctx context.Context, config_obj *config_proto.Config,
-	rows []*ordereddict.Dict, artifact, client_id, flow_id string) error {
+	rows []*ordereddict.Dict, opts services.JournalOptions) error {
 
 	serialized, err := json.MarshalJsonl(rows)
 	if err != nil {
@@ -560,26 +632,26 @@ func (self *ReplicationService) PushRowsToArtifact(
 	}
 	replicationItemSize.Observe(float64(len(serialized)))
 
-	err = self.pushRowsToLocalQueueManager(ctx,
-		config_obj, rows, artifact, client_id, flow_id)
+	err = self.pushRowsToLocalQueueManager(ctx, config_obj, rows, opts)
 	if err != nil {
 		return err
 	}
 
 	// Do not replicate the event if the master does not care about it.
-	if !self.isEventRegistered(artifact) {
+	if !self.isEventRegistered(opts.Queue()) {
 		return nil
 	}
 
 	replicationTotalSent.Inc()
 
 	request := &api_proto.PushEventRequest{
-		Artifact: artifact,
-		ClientId: client_id,
-		FlowId:   flow_id,
+		Artifact: opts.ArtifactName,
+		ClientId: opts.ClientId,
+		FlowId:   opts.FlowId,
 		Jsonl:    serialized,
 		Rows:     int64(len(rows)),
 		OrgId:    self.config_obj.OrgId,
+		Username: opts.Username,
 	}
 
 	// Should not block! If the channel is full we save the event
@@ -593,13 +665,22 @@ func (self *ReplicationService) PushRowsToArtifact(
 	}
 }
 
-func (self *ReplicationService) GetWatchers() []string {
+func (self *ReplicationService) GetWatchers() []artifact_modes.QueueName {
 	return nil
 }
 
-// Watch the master for new events
 func (self *ReplicationService) Watch(
-	ctx context.Context, queue, watcher_name string) (
+	ctx context.Context, queue services.JournalOptions,
+	watcher_name string) (<-chan *ordereddict.Dict, func()) {
+
+	return self.WatchQueue(ctx, queue.Queue(), watcher_name)
+}
+
+// Watch the master for new events
+func (self *ReplicationService) WatchQueue(
+	ctx context.Context,
+	queue artifact_modes.QueueName,
+	watcher_name string) (
 	<-chan *ordereddict.Dict, func()) {
 
 	output_chan := make(chan *ordereddict.Dict)
@@ -607,11 +688,15 @@ func (self *ReplicationService) Watch(
 
 	go func() {
 		for {
-			in_chan := self.watchOnce(subctx, queue, watcher_name)
+			in_chan := self.watchOnce(
+				subctx, string(queue), watcher_name)
 
 		retry:
 			for {
 				select {
+				case <-self.ctx.Done():
+					return
+
 				case event, ok := <-in_chan:
 					if !ok {
 						break retry
@@ -634,7 +719,9 @@ func (self *ReplicationService) Watch(
 				// tests where the time is mocked for the After(delay)
 				// above does not work.
 				if utils.GetTime().Now().Sub(last_try) < time.Minute {
-					utils.SleepWithCtx(ctx, time.Minute)
+					if !utils.SleepWithCtx(ctx, time.Minute) {
+						return
+					}
 				}
 			}
 
@@ -668,6 +755,7 @@ func (self *ReplicationService) watchOnce(
 		logger.Error("<red>ReplicationService %v</> Unable to connect %v",
 			services.GetOrgName(self.config_obj), err)
 		close(output_chan)
+		cancel()
 		return output_chan
 	}
 
@@ -676,6 +764,7 @@ func (self *ReplicationService) watchOnce(
 		logger.Error("<red>ReplicationService %v</> Unable to connect %v",
 			services.GetOrgName(self.config_obj), err)
 		close(output_chan)
+		cancel()
 		return output_chan
 	}
 
@@ -687,14 +776,17 @@ func (self *ReplicationService) watchOnce(
 	})
 	if err != nil {
 		close(output_chan)
-		closer()
+		_ = closer()
+		cancel()
 		return output_chan
 	}
 
 	go func() {
-		defer closer()
-		defer close(output_chan)
-		defer cancel()
+		defer func() {
+			cancel()
+			close(output_chan)
+			_ = closer()
+		}()
 
 		for {
 			event, err := stream.Recv()
@@ -704,7 +796,6 @@ func (self *ReplicationService) watchOnce(
 
 			replicationTotalReceive.Inc()
 
-			logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
 			dict := ordereddict.NewDict()
 			err = dict.UnmarshalJSON(event.Jsonl)
 			if err == nil {
@@ -713,8 +804,11 @@ func (self *ReplicationService) watchOnce(
 					return
 
 				case output_chan <- dict:
-					logger.Debug("<green>ReplicationService %v</>: Received event on %v\n",
-						services.GetOrgName(self.config_obj), queue)
+					/*
+						logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
+						logger.Debug("<green>ReplicationService %v</>: Received event on %v\n",
+							services.GetOrgName(self.config_obj), queue)
+					*/
 				}
 			}
 		}
@@ -738,7 +832,7 @@ func NewReplicationService(
 	service := &ReplicationService{
 		config_obj:          config_obj,
 		locks:               make(map[string]*sync.Mutex),
-		masterRegistrations: make(map[string]bool),
+		masterRegistrations: make(map[artifact_modes.QueueName]bool),
 		batch:               make(map[string]*jsonBatch),
 	}
 

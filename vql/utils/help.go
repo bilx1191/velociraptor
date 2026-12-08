@@ -4,9 +4,9 @@ import (
 	"context"
 
 	"github.com/Velocidex/ordereddict"
-	"gopkg.in/yaml.v2"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	"www.velocidex.com/golang/velociraptor/artifacts/assets"
+	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
 )
@@ -15,6 +15,7 @@ func init() {
 	vql_subsystem.RegisterPlugin(
 		vfilter.GenericListPlugin{
 			PluginName: "help",
+			Metadata:   vql_subsystem.VQLMetadata().Build(),
 			Function: func(
 				ctx context.Context,
 				scope vfilter.Scope,
@@ -28,7 +29,7 @@ func init() {
 					return nil
 				}
 
-				err = yaml.Unmarshal(serialized, &info)
+				err = utils.YamlUnmarshalStrict(serialized, &info)
 				if err != nil {
 					scope.Log("help: %v", err)
 					return nil

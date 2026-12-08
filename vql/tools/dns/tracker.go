@@ -34,8 +34,8 @@ func NewDNSTracker() *DNSTracker {
 		by_ip:   ttlcache.NewCache(),
 	}
 
-	res.by_ip.SetTTL(time.Hour)
-	res.by_name.SetTTL(time.Hour)
+	_ = res.by_ip.SetTTL(time.Hour)
+	_ = res.by_name.SetTTL(time.Hour)
 	res.by_ip.SetCacheSizeLimit(1000)
 	res.by_name.SetCacheSizeLimit(1000)
 
@@ -57,7 +57,7 @@ func (self *DNSTracker) Set(ip, name string) {
 	if ok {
 		set[name] = true
 	}
-	self.by_ip.Set(ip, set)
+	_ = self.by_ip.Set(ip, set)
 
 	set_any, err = self.by_name.Get(name)
 	if err != nil {
@@ -68,7 +68,7 @@ func (self *DNSTracker) Set(ip, name string) {
 	if ok {
 		set[ip] = true
 	}
-	self.by_name.Set(name, set)
+	_ = self.by_name.Set(name, set)
 }
 
 func (self *DNSTracker) ByName(name string) (res []string) {
@@ -106,7 +106,7 @@ func (self CacheDNS) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("cache_dns", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "cache_dns", args)()
 
 	arg := &CacheDNSArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -122,9 +122,10 @@ func (self CacheDNS) Call(ctx context.Context,
 
 func (self *CacheDNS) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "cache_dns",
-		Doc:     "Add a DNS record to the cache..",
-		ArgType: type_map.AddType(scope, &CacheDNSArgs{}),
+		Name:     "cache_dns",
+		Doc:      "Add a DNS record to the cache..",
+		ArgType:  type_map.AddType(scope, &CacheDNSArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 

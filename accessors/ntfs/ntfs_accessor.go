@@ -34,6 +34,7 @@ import (
 
 	ntfs "www.velocidex.com/golang/go-ntfs/parser"
 	"www.velocidex.com/golang/velociraptor/accessors"
+	"www.velocidex.com/golang/velociraptor/accessors/file"
 	"www.velocidex.com/golang/velociraptor/accessors/ntfs/readers"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/uploads"
@@ -148,6 +149,14 @@ func NewNTFSFileSystemAccessor(
 	}
 }
 
+func (self NTFSFileSystemAccessor) Describe() *accessors.AccessorDescriptor {
+	return &accessors.AccessorDescriptor{
+		Name:        "raw_ntfs",
+		Description: `Access the NTFS filesystem inside an image by parsing NTFS.`,
+		CallSite:    accessors.NewCallSite(),
+	}
+}
+
 func (self NTFSFileSystemAccessor) New(scope vfilter.Scope) (
 	accessors.FileSystemAccessor, error) {
 	// Create a new cache in the scope.
@@ -180,8 +189,17 @@ func (self *NTFSFileSystemAccessor) ReadDir(path string) (
 	return self.ReadDirWithOSPath(fullpath)
 }
 
+// NTFS filesystems are usually case insensitive.
+func (self NTFSFileSystemAccessor) GetCanonicalFilename(
+	path *accessors.OSPath) string {
+	return strings.ToLower(path.String())
+}
+
 func (self *NTFSFileSystemAccessor) ReadDirWithOSPath(
 	fullpath *accessors.OSPath) (res []accessors.FileInfo, err error) {
+
+	defer Instrument("ReadDirWithOSPath")()
+
 	defer func() {
 		r := recover()
 		if r != nil {
@@ -190,6 +208,11 @@ func (self *NTFSFileSystemAccessor) ReadDirWithOSPath(
 			err, _ = r.(error)
 		}
 	}()
+
+	err = file.CheckPrefix(fullpath)
+	if err != nil {
+		return nil, err
+	}
 
 	result := []accessors.FileInfo{}
 
@@ -353,6 +376,8 @@ func (self *NTFSFileSystemAccessor) Open(
 func (self *NTFSFileSystemAccessor) OpenWithOSPath(
 	fullpath *accessors.OSPath) (res accessors.ReadSeekCloser, err error) {
 
+	defer Instrument("OpenWithOSPath")()
+
 	defer func() {
 		r := recover()
 		if r != nil {
@@ -361,6 +386,11 @@ func (self *NTFSFileSystemAccessor) OpenWithOSPath(
 			err, _ = r.(error)
 		}
 	}()
+
+	err = file.CheckPrefix(fullpath)
+	if err != nil {
+		return nil, err
+	}
 
 	device := self.device
 	accessor := self.accessor
@@ -372,9 +402,11 @@ func (self *NTFSFileSystemAccessor) OpenWithOSPath(
 		accessor = fullpath.DelegateAccessor()
 	}
 
-	// We dont want to open a subpath of the filesystem, instead we
-	// special case this as openning the raw device.
+	// We don't want to open a subpath of the filesystem, instead we
+	// special case this as opening the raw device.
 	if len(fullpath.Components) == 0 {
+		defer Instrument("RawDevice")()
+
 		accessor, err := accessors.GetAccessor(accessor, self.scope)
 		if err != nil {
 			return nil, err
@@ -387,8 +419,8 @@ func (self *NTFSFileSystemAccessor) OpenWithOSPath(
 
 		files.Add(device.String())
 
-		reader, err := ntfs.NewPagedReader(
-			utils.MakeReaderAtter(file), 0x1000, 10000)
+		reader, err := utils.NewPagedReader(
+			utils.MakeReaderAtter(file), 0x1000, 1000)
 		if err != nil {
 			return nil, err
 		}
@@ -459,6 +491,11 @@ func (self *NTFSFileSystemAccessor) LstatWithOSPath(
 		}
 	}()
 
+	err = file.CheckPrefix(fullpath)
+	if err != nil {
+		return nil, err
+	}
+
 	device := self.device
 	accessor := self.accessor
 	if device == nil {
@@ -515,6 +552,8 @@ func Open(scope vfilter.Scope, self *ntfs.MFT_ENTRY,
 	ntfs_ctx *ntfs.NTFSContext,
 	device *accessors.OSPath, accessor string,
 	filename *accessors.OSPath) (*ntfs.MFT_ENTRY, error) {
+
+	defer Instrument("Open")()
 
 	components := filename.Components
 
@@ -581,8 +620,7 @@ func Open(scope vfilter.Scope, self *ntfs.MFT_ENTRY,
 }
 
 func init() {
-	accessors.Register("raw_ntfs", &NTFSFileSystemAccessor{},
-		`Access the NTFS filesystem inside an image by parsing NTFS.`)
+	accessors.Register(&NTFSFileSystemAccessor{})
 
 	json.RegisterCustomEncoder(&NTFSFileInfo{}, accessors.MarshalGlobFileInfo)
 }

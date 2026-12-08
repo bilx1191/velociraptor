@@ -22,9 +22,10 @@ import (
 	"www.velocidex.com/golang/velociraptor/datastore"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/grpc_client"
-	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/logging"
+	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/services"
+	"www.velocidex.com/golang/velociraptor/services/debug"
 	"www.velocidex.com/golang/velociraptor/services/journal"
 	"www.velocidex.com/golang/velociraptor/utils"
 )
@@ -65,13 +66,17 @@ func PushMetrics(ctx context.Context, wg *sync.WaitGroup,
 				continue
 			}
 
-			if calculateMetrics(metrics) == nil {
+			err = calculateMetrics(metrics)
+			if err == nil {
 				rows[0] = ordereddict.NewDict().
 					Set("Node", node_name).
 					Set("Metrics", metrics.ToDict())
-				err = journal.PushRowsToArtifact(ctx, config_obj,
-					rows, "Server.Internal.FrontendMetrics",
-					"server", "")
+
+				_ = journal.PushRowsToArtifact(
+					ctx, config_obj, rows,
+					artifacts.FRONTEND_METRICS.
+						WithSuperUser().
+						WithFrom("FrontendMetrics"))
 			}
 		}
 
@@ -132,6 +137,11 @@ func calculateOrgConnectionClients(metric *FrontendMetrics) error {
 		return err
 	}
 	for _, org := range org_manager.ListOrgs() {
+		// Do not include redirected orgs for now.
+		if org.Redirected {
+			continue
+		}
+
 		org_config_obj, err := org_manager.GetOrgConfig(org.Id)
 		if err != nil {
 			continue
@@ -175,6 +185,25 @@ type MasterFrontendManager struct {
 
 	mu    sync.Mutex
 	stats map[string]*FrontendMetrics
+
+	housekeep_throttler         *utils.Throttler
+	housekeep_concurrency       *utils.Concurrency
+	housekeep_concurrency_gauge utils.AtomicGauge
+}
+
+func (self *MasterFrontendManager) ChargeHouseKeepingOp(ctx context.Context) {
+	self.mu.Lock()
+	t := self.housekeep_throttler
+	self.mu.Unlock()
+
+	if t != nil {
+		t.Wait(ctx)
+	}
+}
+
+func (self *MasterFrontendManager) GetHousekeepSlot(
+	ctx context.Context) (func(), error) {
+	return self.housekeep_concurrency.StartConcurrencyControl(ctx)
 }
 
 func (self *MasterFrontendManager) processMetrics(ctx context.Context,
@@ -186,13 +215,8 @@ func (self *MasterFrontendManager) processMetrics(ctx context.Context,
 		return nil
 	}
 
-	serialized, err := json.Marshal(row_metric)
-	if err != nil {
-		return err
-	}
-
 	metric := &FrontendMetrics{}
-	err = json.Unmarshal(serialized, metric)
+	err := utils.ParseIntoStruct(row_metric, metric)
 	if err != nil {
 		return err
 	}
@@ -212,7 +236,7 @@ func (self *MasterFrontendManager) GetMinionCount() int {
 
 	for node_name, metric := range self.stats {
 		if node_name != "master" {
-			if time.Now().Sub(metric.Timestamp) < 60*time.Second {
+			if time.Since(metric.Timestamp) < 60*time.Second {
 				res++
 			}
 		}
@@ -251,7 +275,7 @@ func (self *MasterFrontendManager) prepareOrgStats() (
 
 		for _, v := range self.stats {
 			if now.Sub(v.Timestamp) < 60*time.Second {
-				count, _ := v.ClientCommsCurrentConnections[org.Id]
+				count := v.ClientCommsCurrentConnections[org.Id]
 				total += count
 			}
 		}
@@ -266,7 +290,7 @@ func (self *MasterFrontendManager) prepareOrgStats() (
 	return result, nil
 }
 
-// Every 10 seconds read the cummulative stats and update the
+// Every 10 seconds read the cumulative stats and update the
 // Server.Monitor.Health artifact.
 func (self *MasterFrontendManager) UpdateStats(ctx context.Context) {
 	for {
@@ -303,7 +327,9 @@ func (self *MasterFrontendManager) UpdateStats(ctx context.Context) {
 
 			_ = journal.PushRowsToArtifact(ctx, org_config_obj,
 				[]*ordereddict.Dict{v},
-				"Server.Monitor.Health/Prometheus", "server", "")
+				artifacts.HEALTH_STATS.
+					WithSuperUser().
+					WithFrom("FrontendService"))
 		}
 	}
 }
@@ -346,13 +372,13 @@ func (self *MasterFrontendManager) Start(ctx context.Context, wg *sync.WaitGroup
 	}
 
 	go self.UpdateStats(ctx)
-	go utils.Retry(ctx, func() error {
-		return journal.WatchQueueWithCB(ctx, config_obj, wg,
-			"Server.Internal.FrontendMetrics",
-			"FrontendService",
-			self.processMetrics)
-	}, 10, time.Second)
-
+	go func() {
+		_ = utils.Retry(ctx, func() error {
+			return journal.WatchQueueWithCB(ctx, config_obj, wg,
+				artifacts.FRONTEND_METRICS,
+				"FrontendService", self.processMetrics)
+		}, 1000, time.Second)
+	}()
 	return err
 }
 
@@ -365,6 +391,15 @@ func NewMinionFrontendManager(
 	config_obj *config_proto.Config,
 	name string) *MinionFrontendManager {
 	return &MinionFrontendManager{config_obj: config_obj, name: name}
+}
+
+func (self MinionFrontendManager) ChargeHouseKeepingOp(
+	ctx context.Context) {
+}
+
+func (self MinionFrontendManager) GetHousekeepSlot(
+	ctx context.Context) (func(), error) {
+	return func() {}, nil
 }
 
 func (self MinionFrontendManager) GetMinionCount() int {
@@ -462,10 +497,57 @@ func NewFrontendService(ctx context.Context, wg *sync.WaitGroup,
 			config_obj: config_obj,
 			stats:      make(map[string]*FrontendMetrics),
 		}
+
+		var housekeep_rate, concurrency int64
+		if config_obj.Frontend != nil && config_obj.Frontend.Resources != nil {
+			housekeep_rate = config_obj.Frontend.Resources.HousekeepOpRate
+			concurrency = config_obj.Frontend.Resources.HousekeepConcurrency
+		}
+
+		// Reasonable default
+		if housekeep_rate == 0 {
+			housekeep_rate = 100
+		}
+
+		if concurrency == 0 {
+			concurrency = 4
+		}
+
+		if housekeep_rate > 0 {
+			manager.housekeep_throttler = utils.NewThrottler(uint64(housekeep_rate))
+		}
+
+		manager.housekeep_concurrency = utils.NewConcurrencyControl(
+			int(concurrency), 10*time.Minute)
+		manager.housekeep_concurrency.SetGauge(
+			&manager.housekeep_concurrency_gauge)
+
+		debug.RegisterProfileWriter(debug.ProfileWriterInfo{
+			Name:          "Frontend",
+			Description:   "Report Master Frontend stats",
+			ProfileWriter: manager.ProfileWriter,
+			Categories:    []string{"Global"},
+		})
+
 		return manager, manager.Start(ctx, wg, config_obj)
 	}
 
+	// Start the minion frontend.
+	// Initialize the global VQL mode to minion mode.
+	err := InitializeMinionVQL(config_obj)
+	if err != nil {
+		return nil, err
+	}
+
 	manager := &MinionFrontendManager{config_obj: config_obj}
+
+	debug.RegisterProfileWriter(debug.ProfileWriterInfo{
+		Name:          "Frontend",
+		Description:   "Report Minion Frontend stats",
+		ProfileWriter: manager.ProfileWriter,
+		Categories:    []string{"Global"},
+	})
+
 	return manager, manager.Start(ctx, wg, config_obj)
 }
 

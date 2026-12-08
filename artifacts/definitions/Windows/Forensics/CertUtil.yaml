@@ -1,11 +1,14 @@
 name: Windows.Forensics.CertUtil
 description: |
+  Extracts download metadata from the Windows Certutil
+  CryptnetUrlCache to reveal LOLBin downloads.
+
   The Windows Certutil binary is capable of downloading arbitrary
-  files. Attackers typically use it to fetch tools undetected using
-  Living off the Land (LOL) techniques.
+  files. Attackers typically use it to fetch tools undetected when
+  using "Living off the Land" (LOL) techniques.
 
   Certutil maintains a cache of the downloaded files and this contains
-  valuable metadata. This artifact parses this metadata to establish
+  valuable metadata. The artifact parses this metadata to establish
   what was downloaded and when.
 
 reference:

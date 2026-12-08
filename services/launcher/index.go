@@ -66,7 +66,13 @@ func (self *flowIndexBuilder) BuildFlowIndexFromDatastore(
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	return self.buildFlowIndexFromDatastore(ctx, config_obj, storage_manager)
+	// Use a non-interruptible ctx to ensure we finish building the
+	// index in a reasonable time. Otherwise if the calle cancels the
+	// context quickly we might end up with a partial index.
+	sub_ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	return self.buildFlowIndexFromDatastore(sub_ctx, config_obj, storage_manager)
 }
 
 func (self *flowIndexBuilder) buildFlowIndexFromDatastore(
@@ -110,13 +116,21 @@ func (self *flowIndexBuilder) buildFlowIndexFromDatastore(
 	}
 
 	flow_reader := NewFlowReader(
-		ctx, config_obj, storage_manager, self.client_id)
+		ctx, config_obj, storage_manager, self.client_id,
+		services.GetFlowOptions{
+			// We do not need the full flow object
+			Request: false,
+		})
 
 	go func() {
 		defer flow_reader.Close()
 
 		for k := range seen {
-			flow_reader.In <- k
+			select {
+			case <-ctx.Done():
+				return
+			case flow_reader.In <- k:
+			}
 		}
 	}()
 
@@ -131,15 +145,27 @@ func (self *flowIndexBuilder) buildFlowIndexFromDatastore(
 	}
 	defer rs_writer.Close()
 
-	for flow := range flow_reader.Out {
-		rs_writer.Write(ordereddict.NewDict().
-			Set("FlowId", flow.SessionId).
-			Set("Artifacts", flow.Request.Artifacts).
-			Set("Created", flow.CreateTime).
-			Set("Creator", flow.Request.Creator))
-	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
 
-	return nil
+		case flow, ok := <-flow_reader.Out:
+			if !ok {
+				return nil
+			}
+
+			if flow == nil || flow.Request == nil {
+				continue
+			}
+
+			rs_writer.Write(ordereddict.NewDict().
+				Set("FlowId", flow.SessionId).
+				Set("Artifacts", flow.Request.Artifacts).
+				Set("Created", flow.CreateTime).
+				Set("Creator", flow.Request.Creator))
+		}
+	}
 }
 
 // Filter the index through the journal.

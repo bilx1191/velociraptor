@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/Velocidex/ordereddict"
-	"www.velocidex.com/golang/velociraptor/third_party/cache"
+	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/vql/functions"
 	"www.velocidex.com/golang/vfilter"
 )
@@ -38,7 +38,7 @@ func (self *DummyProcessTracker) getLookup(
 		self.lookup = make(map[string]*ProcessEntry)
 	}
 
-	// Expire old looksup after 10 seconds
+	// Expire old lookups after 10 seconds
 	now := time.Now()
 	if now.Before(self.age.Add(10 * time.Second)) {
 		return self.lookup
@@ -79,8 +79,13 @@ func (self *DummyProcessTracker) Get(ctx context.Context,
 	return entry, pres
 }
 
-func (self *DummyProcessTracker) Stats() cache.Stats {
-	return cache.Stats{}
+func (self *DummyProcessTracker) Peek(ctx context.Context,
+	scope vfilter.Scope, id string) (*ProcessEntry, bool) {
+	return self.Get(ctx, scope, id)
+}
+
+func (self *DummyProcessTracker) Stats() Stats {
+	return Stats{}
 }
 
 func (self *DummyProcessTracker) Enrich(
@@ -104,7 +109,8 @@ func (self *DummyProcessTracker) Processes(
 }
 
 func (self *DummyProcessTracker) CallChain(
-	ctx context.Context, scope vfilter.Scope, id string) []*ProcessEntry {
+	ctx context.Context, scope vfilter.Scope,
+	id string, max_items int64) []*ProcessEntry {
 
 	lookup := self.getLookup(ctx, scope)
 	result := []*ProcessEntry{}
@@ -117,6 +123,9 @@ func (self *DummyProcessTracker) CallChain(
 		}
 
 		result = append(result, proc)
+		if int64(len(result)) > max_items {
+			break
+		}
 		id = proc.ParentId
 	}
 
@@ -124,20 +133,29 @@ func (self *DummyProcessTracker) CallChain(
 }
 
 func (self *DummyProcessTracker) Children(
-	ctx context.Context, scope vfilter.Scope, id string) []*ProcessEntry {
+	ctx context.Context, scope vfilter.Scope,
+	id string, max_items int64) (res []*ProcessEntry) {
 
-	result := []*ProcessEntry{}
-	for _, proc := range self.Processes(ctx, scope) {
-		if proc.ParentId == id {
-			result = append(result, proc)
+	entry, pres := self.Get(ctx, scope, id)
+	if !pres {
+		return nil
+	}
+
+	for _, child_id := range entry.Children {
+		child, pres := self.Get(ctx, scope, child_id)
+		if pres {
+			res = append(res, child)
+		}
+		if int64(len(res)) > max_items {
+			break
 		}
 	}
 
-	return result
+	return res
 }
 
-func (self *DummyProcessTracker) Updates() chan *ProcessEntry {
-	output_chan := make(chan *ProcessEntry)
+func (self *DummyProcessTracker) Updates() chan *UpdateProcessEntry {
+	output_chan := make(chan *UpdateProcessEntry)
 	close(output_chan)
 
 	return output_chan
@@ -183,10 +201,12 @@ func getProcessEntry(ctx context.Context,
 		create_time = t
 	}
 
+	serialized, _ := json.MarshalString(row)
+
 	return &ProcessEntry{
 		Id:        fmt.Sprintf("%v", pid),
 		ParentId:  fmt.Sprintf("%v", ppid),
 		StartTime: create_time,
-		Data:      row,
+		JSONData:  serialized,
 	}, true
 }

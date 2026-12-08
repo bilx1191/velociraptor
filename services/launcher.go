@@ -43,7 +43,6 @@ package services
 
 import (
 	"context"
-	"os"
 	"time"
 
 	"github.com/Velocidex/ordereddict"
@@ -65,8 +64,9 @@ const (
 )
 
 var (
-	FlowNotFoundError = utils.Wrap(os.ErrNotExist, "Flow not found")
-	DryRunOnly        = DeleteFlowOptions{
+	FlowNotFoundError        = utils.Wrap(utils.NotFoundError, "Flow not found")
+	FlowRequestNotFoundError = utils.Wrap(utils.NotFoundError, "Flow Request not found")
+	DryRunOnly               = DeleteFlowOptions{
 		ReallyDoIt: false,
 	}
 )
@@ -84,7 +84,8 @@ func GetLauncher(config_obj *config_proto.Config) (Launcher, error) {
 		return nil, err
 	}
 
-	return org_manager.Services(config_obj.OrgId).Launcher()
+	svc := org_manager.Services(config_obj.OrgId)
+	return svc.Launcher()
 }
 
 // Options for the GetFlowOptions API. This ensures we do no more work
@@ -93,6 +94,9 @@ type GetFlowOptions struct {
 
 	// Include the flow downloads (ZIP exports of the flow).
 	Downloads bool
+
+	// Also include the full request data.
+	Request bool
 }
 
 type DeleteFlowOptions struct {
@@ -115,6 +119,12 @@ type CompilerOptions struct {
 	// Generate precondition queries.
 	DisablePrecondition bool
 
+	// Leave upload and upload_file parameters as they are instead of
+	// fetching them. The Artifact() plugin sets this because its
+	// caller passes values that were already converted, so an upload
+	// parameter holds the content and not the URL.
+	SkipUploadConversion bool
+
 	// Ignore Missing Artifacts without raising an error.
 	IgnoreMissingArtifacts bool
 
@@ -131,6 +141,17 @@ type FlowSummary struct {
 
 type FlowStorer interface {
 	WriteFlow(
+		ctx context.Context,
+		config_obj *config_proto.Config,
+		flow *flows_proto.ArtifactCollectorContext,
+
+		// These opts represent which of the fields in the flow object
+		// are valid. For example, if the request is valid, then we
+		// store it, otherwise we do not store it.
+		options GetFlowOptions,
+		completion func()) error
+
+	WriteFlowStats(
 		ctx context.Context,
 		config_obj *config_proto.Config,
 		flow *flows_proto.ArtifactCollectorContext,
@@ -156,7 +177,9 @@ type FlowStorer interface {
 	LoadCollectionContext(
 		ctx context.Context,
 		config_obj *config_proto.Config,
-		client_id, flow_id string) (*flows_proto.ArtifactCollectorContext, error)
+		client_id, flow_id string,
+		options GetFlowOptions,
+	) (*flows_proto.ArtifactCollectorContext, error)
 
 	ListFlows(
 		ctx context.Context,
@@ -167,7 +190,7 @@ type FlowStorer interface {
 
 	// Get the exact requests that were sent for this collection (for
 	// provenance).
-	GetFlowRequests(
+	GetFlowTasks(
 		ctx context.Context,
 		config_obj *config_proto.Config,
 		client_id string, flow_id string,
@@ -198,7 +221,7 @@ type Launcher interface {
 	// goroutine. This means all the artifacts in the
 	// ArtifactCollectorArgs will be collected one after the other
 	// in turn. If callers want to collect artifacts in parallel
-	// then they need to perpare several VQLCollectorArgs and
+	// then they need to prepare several VQLCollectorArgs and
 	// launch them as separate messages.
 
 	// This method is only useful when the caller wants to cache
@@ -239,6 +262,7 @@ type Launcher interface {
 		config_obj *config_proto.Config,
 		client_id string,
 		options result_sets.ResultSetOptions,
+		flow_options GetFlowOptions,
 		offset, length int64) (*api_proto.ApiFlowResponse, error)
 
 	// Get the details of a flow - this has a lot more information
@@ -255,6 +279,13 @@ type Launcher interface {
 		config_obj *config_proto.Config,
 		client_id, flow_id, principal string) (
 		res *api_proto.StartFlowResponse, err error)
+
+	// Replay flow transactions to continue if possible.
+	ResumeFlow(
+		ctx context.Context,
+		config_obj *config_proto.Config,
+		client_id, flow_id string) (
+		[]*actions_proto.UploadTransaction, error)
 
 	DeleteEvents(
 		ctx context.Context,

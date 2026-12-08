@@ -22,9 +22,10 @@ type PatchFunction struct{}
 
 func (self PatchFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "patch",
-		Doc:     "Patch a JSON object with a JSON patch.",
-		ArgType: type_map.AddType(scope, PatchFunctionArgs{}),
+		Name:     "patch",
+		Doc:      "Patch a JSON object with a JSON patch.",
+		ArgType:  type_map.AddType(scope, PatchFunctionArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -47,7 +48,7 @@ func (self *PatchFunction) Call(
 	args *ordereddict.Dict) vfilter.Any {
 	arg := &PatchFunctionArgs{}
 
-	defer vql_subsystem.RegisterMonitor("patch", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "patch", args)()
 
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
 	if err != nil {

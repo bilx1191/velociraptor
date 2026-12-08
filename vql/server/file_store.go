@@ -33,6 +33,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/file_store/path_specs"
+	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/paths"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/vql"
@@ -86,22 +87,26 @@ func (self *DeleteFileStore) Call(ctx context.Context,
 
 	vfs_path := arg.VFSPath.Reduce(ctx)
 	principal := vql_subsystem.GetPrincipal(scope)
-	services.LogAudit(ctx,
+	err = services.LogAudit(ctx,
 		config_obj, principal, "file_store_delete",
 		ordereddict.NewDict().Set("vfs", vfs_path))
+	if err != nil {
+		logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+		logger.Error("<red>DeleteFileStoreArgs</> %v %v", principal, vfs_path)
+	}
 
 	switch t := vfs_path.(type) {
 	case *path_specs.DSPathSpec:
 		err = db.DeleteSubject(config_obj, t)
 
 	case path_specs.DSPathSpec:
-		err = db.DeleteSubject(config_obj, t)
+		err = db.DeleteSubject(config_obj, &t)
 
 	case *path_specs.FSPathSpec:
 		err = file_store_factory.Delete(t)
 
 	case path_specs.FSPathSpec:
-		err = file_store_factory.Delete(t)
+		err = file_store_factory.Delete(&t)
 
 	case *accessors.OSPath:
 		path_spec := path_specs.NewSafeFilestorePath(t.Components...).
@@ -184,13 +189,13 @@ func (self *FileStore) Call(ctx context.Context,
 		return datastore.AsFilestoreFilename(db, config_obj, t)
 
 	case path_specs.FSPathSpec:
-		return datastore.AsFilestoreFilename(db, config_obj, t)
+		return datastore.AsFilestoreFilename(db, config_obj, &t)
 
 	case *path_specs.DSPathSpec:
 		return datastore.AsDatastoreFilename(db, config_obj, t)
 
 	case path_specs.DSPathSpec:
-		return datastore.AsDatastoreFilename(db, config_obj, t)
+		return datastore.AsDatastoreFilename(db, config_obj, &t)
 
 	case *accessors.OSPath:
 		return datastore.AsFilestoreFilename(db, config_obj,
@@ -216,9 +221,10 @@ func (self *FileStore) Call(ctx context.Context,
 
 func (self FileStore) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "file_store",
-		Doc:     "Resolves file store paths into full filesystem paths. ",
-		ArgType: type_map.AddType(scope, &FileStoreArgs{}),
+		Name:     "file_store",
+		Doc:      "Resolves file store paths into full filesystem paths. ",
+		ArgType:  type_map.AddType(scope, &FileStoreArgs{}),
+		Metadata: vql.VQLMetadata().Build(),
 	}
 }
 

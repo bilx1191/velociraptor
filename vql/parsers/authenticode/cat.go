@@ -6,7 +6,6 @@ package authenticode
 import (
 	"errors"
 	"fmt"
-	"io/ioutil"
 	"os"
 	"syscall"
 	"unsafe"
@@ -14,9 +13,11 @@ import (
 	"github.com/Velocidex/ordereddict"
 	"github.com/Velocidex/pkcs7"
 	"www.velocidex.com/golang/go-pe"
+	"www.velocidex.com/golang/velociraptor/accessors/file"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/utils"
+	"www.velocidex.com/golang/velociraptor/utils/allocs"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	windows "www.velocidex.com/golang/velociraptor/vql/windows"
 	"www.velocidex.com/golang/vfilter"
@@ -68,7 +69,7 @@ func VerifyCatalogSignature(
 	defer windows.CryptCATAdminReleaseContext(CatAdminHandle, 0)
 
 	hash_length := uint32(100)
-	hash := utils.AllocateBuff(100)
+	hash := allocs.AllocateAlignedBuff(100)
 
 	err = windows.CryptCATAdminCalcHashFromFileHandle2(CatAdminHandle, fd.Fd(),
 		&hash_length, &hash[0], 0)
@@ -146,18 +147,23 @@ func VerifyCatalogSignature(
 	return cat_file, nil
 }
 
-func ParseCatFile(cat_file string, output *ordereddict.Dict, verbose bool) error {
+func ParseCatFile(cat_file string, output *ordereddict.Dict, verbose bool) (err error) {
 
 	// Set the catalog file even if we can not read it - will be
 	// replaced later with the proper parse.
 	output.Update("_ExtraInfo", ordereddict.NewDict().
 		Set("Catalog", cat_file))
 
+	cat_file, err = file.CheckPath(cat_file)
+	if err != nil {
+		return err
+	}
+
 	cat_fd, err := os.Open(cat_file)
 	if err != nil {
 		return err
 	}
-	data, err := ioutil.ReadAll(cat_fd)
+	data, err := utils.ReadAllWithLimit(cat_fd, constants.MAX_MEMORY)
 	if err != nil {
 		return err
 	}

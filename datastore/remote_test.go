@@ -13,11 +13,13 @@ import (
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	"www.velocidex.com/golang/velociraptor/config"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/datastore"
 	"www.velocidex.com/golang/velociraptor/file_store/test_utils"
 	"www.velocidex.com/golang/velociraptor/grpc_client"
 	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/utils"
 	"www.velocidex.com/golang/velociraptor/utils/tempfile"
 	"www.velocidex.com/golang/velociraptor/vtesting"
 )
@@ -28,9 +30,10 @@ type RemoteTestSuite struct {
 
 func (self *RemoteTestSuite) SetupTest() {
 	var err error
-	os.Setenv("VELOCIRAPTOR_LITERAL_CONFIG", test_utils.SERVER_CONFIG)
+	os.Setenv(constants.VELOCIRAPTOR_LITERAL_CONFIG, test_utils.SERVER_CONFIG)
 	self.ConfigObj, err = new(config.Loader).
-		WithEnvLiteralLoader("VELOCIRAPTOR_LITERAL_CONFIG").WithRequiredFrontend().
+		WithEnvLiteralLoader(constants.VELOCIRAPTOR_LITERAL_CONFIG).
+		WithRequiredFrontend().
 		WithVerbose(true).LoadAndValidate()
 	require.NoError(self.T(), err)
 
@@ -71,7 +74,7 @@ func (self *RemoteTestSuite) TearDownTest() {
 }
 
 func (self *RemoteTestSuite) TestRemoteDataStore() {
-	datastore.RPC_BACKOFF = 0.5
+	utils.RPC_BACKOFF = 0.5
 	self.startAPIServer()
 
 	db := datastore.NewRemoteDataStore(self.Ctx)
@@ -89,14 +92,14 @@ func (self *RemoteTestSuite) TestRemoteDataStore() {
 	assert.NoError(self.T(), err)
 }
 
-// Tgest retry when connecting to
+// Test retry when connecting to
 func (self *RemoteTestSuite) TestRemoteDataStoreMissing() {
 	if testing.Short() {
 		self.T().Skip("skipping test in short mode.")
 	}
 
-	datastore.RPC_BACKOFF = 0
-	datastore.RPC_RETRY = 2
+	utils.RPC_BACKOFF = 0
+	utils.RPC_RETRY = 2
 	logging.ClearMemoryLogs()
 
 	db := datastore.NewRemoteDataStore(self.Ctx)

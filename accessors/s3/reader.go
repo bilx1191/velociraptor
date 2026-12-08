@@ -1,3 +1,6 @@
+//go:build aws
+// +build aws
+
 package s3
 
 import (

@@ -55,13 +55,13 @@
   ## Caveats
 
   It is not possible for clients to present an TLS client certificate
-  because they dont have one. Therefore the Frontend (the service
+  because they don't have one. Therefore the Frontend (the service
   connecting to clients) can not require client certificates. Since
   TLS requires client certificates *before* the HTTP headers it is
   currently impossible to require client certificates **only** for the
   GUI and not the frontend if they share the same port!!!
 
-  This means that client certifacts do not work with using autocert
+  This means that client certificates do not work with using autocert
   (in that case both frontend and GUI share the same port due to
   limitations in the Let's Encrypt protocol).
 
@@ -78,17 +78,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"time"
 
 	"github.com/Velocidex/ordereddict"
-	"github.com/gorilla/csrf"
 	"www.velocidex.com/golang/velociraptor/acls"
 	acl_proto "www.velocidex.com/golang/velociraptor/acls/proto"
-	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	api_utils "www.velocidex.com/golang/velociraptor/api/utils"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/constants"
-	"www.velocidex.com/golang/velociraptor/json"
+	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
 )
@@ -99,9 +96,7 @@ var (
 
 // Certificate based authenticator.
 type CertAuthenticator struct {
-	config_obj       *config_proto.Config
-	base, public_url string
-
+	config_obj    *config_proto.Config
 	x509_roots    *x509.CertPool
 	default_roles []string
 }
@@ -113,13 +108,12 @@ func (self *CertAuthenticator) AddHandlers(mux *api_utils.ServeMux) error {
 
 // It is not really possible to log off when using client certs
 func (self *CertAuthenticator) AddLogoff(mux *api_utils.ServeMux) error {
-	mux.Handle(api_utils.Join(self.base, "/app/logoff.html"),
+	mux.Handle(api_utils.GetBasePath(self.config_obj, "/app/logoff.html"),
 		IpFilter(self.config_obj,
 			api_utils.HandlerFunc(nil,
 				func(w http.ResponseWriter, r *http.Request) {
 					w.Header().Set("WWW-Authenticate", `Basic realm="Restricted"`)
 					http.Error(w, "authorization failed", http.StatusUnauthorized)
-					return
 				})))
 
 	return nil
@@ -140,7 +134,7 @@ func (self *CertAuthenticator) AuthRedirectTemplate() string {
 func (self *CertAuthenticator) getUserNameFromTLSCerts(r *http.Request) (string, error) {
 	// We only trust certs issued by the Velociraptor CA.
 	x509_opts := x509.VerifyOptions{
-		CurrentTime: time.Now(),
+		CurrentTime: utils.GetTime().Now(),
 		Roots:       self.x509_roots,
 	}
 
@@ -163,8 +157,6 @@ func (self *CertAuthenticator) AuthenticateUserHandler(
 
 	return api_utils.HandlerFunc(parent,
 		func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("X-CSRF-Token", csrf.Token(r))
-
 			username, err := self.getUserNameFromTLSCerts(r)
 			if err != nil {
 				http.Error(w,
@@ -176,7 +168,7 @@ func (self *CertAuthenticator) AuthenticateUserHandler(
 			users_manager := services.GetUserManager()
 			user_record, err := users_manager.GetUser(r.Context(), username, username)
 			if err != nil {
-				if errors.Is(err, utils.NotFoundError) ||
+				if utils.IsNotFound(err) ||
 					len(self.default_roles) == 0 {
 					http.Error(w,
 						fmt.Sprintf("authorization failed for %v: %v", username, err),
@@ -188,11 +180,16 @@ func (self *CertAuthenticator) AuthenticateUserHandler(
 				policy := &acl_proto.ApiClientACL{
 					Roles: self.default_roles,
 				}
-				services.LogAudit(r.Context(),
+				err := services.LogAudit(r.Context(),
 					self.config_obj, username, "Automatic User Creation",
 					ordereddict.NewDict().
 						Set("roles", self.default_roles).
 						Set("remote", r.RemoteAddr))
+				if err != nil {
+					logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
+					logger.Error("GetUser LogAudit: Automatic User Creation %v %v",
+						username, r.RemoteAddr)
+				}
 
 				// Use the super user principal to actually add the
 				// username so we have enough permissions.
@@ -218,11 +215,16 @@ func (self *CertAuthenticator) AuthenticateUserHandler(
 			// Does the user have access to the specified org?
 			err = CheckOrgAccess(self.config_obj, r, user_record, permission)
 			if err != nil {
-				services.LogAudit(r.Context(),
+				err := services.LogAudit(r.Context(),
 					self.config_obj, user_record.Name, "Unauthorized username",
 					ordereddict.NewDict().
 						Set("remote", r.RemoteAddr).
 						Set("status", http.StatusUnauthorized))
+				if err != nil {
+					logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
+					logger.Error("CheckOrgAccess LogAudit: Unauthorized username %v %v",
+						user_record.Name, r.RemoteAddr)
+				}
 
 				http.Error(w,
 					fmt.Sprintf("authorization failed: %v", err),
@@ -230,18 +232,10 @@ func (self *CertAuthenticator) AuthenticateUserHandler(
 				return
 			}
 
-			// Checking is successful - user authorized. Here we
-			// build a token to pass to the underlying GRPC
-			// service with metadata about the user.
-			user_info := &api_proto.VelociraptorUser{
-				Name: user_record.Name,
-			}
-
-			// Must use json encoding because grpc can not handle
-			// binary data in metadata.
-			serialized, _ := json.Marshal(user_info)
 			ctx := context.WithValue(
-				r.Context(), constants.GRPC_USER_CONTEXT, string(serialized))
+				r.Context(),
+				constants.GRPC_USER_CONTEXT,
+				utils.Quote(user_record.Name))
 
 			// Need to call logging after auth so it can access
 			// the USER value in the context.

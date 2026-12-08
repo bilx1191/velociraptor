@@ -28,7 +28,7 @@ import (
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/services"
-	"www.velocidex.com/golang/velociraptor/vql"
+	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	vfilter "www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -83,9 +83,11 @@ func (self MailPlugin) Call(
 
 func (self MailPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:    "mail",
-		Doc:     "Send Email to a remote server.",
-		ArgType: type_map.AddType(scope, &MailPluginArgs{}),
+		Name:     "mail",
+		Doc:      "Send Email to a remote server.",
+		ArgType:  type_map.AddType(scope, &MailPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		Version:  2,
 	}
 }
 
@@ -95,11 +97,11 @@ func (self MailFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("mail", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "mail", args)()
 
 	res := ordereddict.NewDict()
 
-	err := vql_subsystem.CheckAccess(scope, acls.SERVER_ADMIN)
+	err := vql_subsystem.CheckAccess(scope, acls.NETWORK)
 	if err != nil {
 		scope.Log("ERROR:mail: %s", err)
 		return res.Set("ErrorStatus", err.Error())
@@ -113,6 +115,12 @@ func (self MailFunction) Call(ctx context.Context,
 
 	arg := &MailPluginArgs{}
 	err = arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
+	if err != nil {
+		scope.Log("ERROR:mail: %v", err)
+		return res.Set("ErrorStatus", err.Error())
+	}
+
+	err = self.maybeForceSecrets(ctx, scope, arg)
 	if err != nil {
 		scope.Log("ERROR:mail: %v", err)
 		return res.Set("ErrorStatus", err.Error())
@@ -169,7 +177,7 @@ func (self MailFunction) Call(ctx context.Context,
 		from = "no-reply@velociraptor.example.com"
 	}
 
-	m := gomail.NewMessage()
+	m := gomail.NewMessage(gomail.SetEncoding(gomail.Unencoded))
 	m.SetHeader("From", from)
 	m.SetHeader("To", arg.To...)
 	if len(arg.CC) > 0 {
@@ -239,6 +247,32 @@ func (self MailFunction) Call(ctx context.Context,
 	return res.Set("ErrorStatus", "OK: Message Sent")
 }
 
+func (self *MailFunction) maybeForceSecrets(
+	ctx context.Context, scope vfilter.Scope,
+	arg *MailPluginArgs) error {
+
+	// Not running on the server, secrets don't work.
+	config_obj, ok := vql_subsystem.GetServerConfig(scope)
+	if !ok {
+		return nil
+	}
+
+	if config_obj.Security == nil {
+		return nil
+	}
+
+	if !config_obj.Security.VqlMustUseSecrets {
+		return nil
+	}
+
+	// If an explicit secret is defined let it filter the URLs.
+	if arg.Secret != "" {
+		return nil
+	}
+
+	return utils.SecretsEnforced
+}
+
 func (self MailFunction) mergeSecretToRequest(
 	ctx context.Context, scope vfilter.Scope,
 	arg *MailPluginArgs, secret_name string) error {
@@ -261,45 +295,29 @@ func (self MailFunction) mergeSecretToRequest(
 		return err
 	}
 
-	get := func(field string, target *string) {
-		res := vql_subsystem.GetStringFromRow(
-			scope, secret_record.Data, field)
-		if res != "" {
-			*target = res
-		}
-	}
+	// Replace the following args from the secret - do not allow users
+	// to override them.
+	arg.Server = secret_record.GetString("server")
+	arg.ServerPort = secret_record.GetUint64("server_port")
+	arg.AuthUsername = secret_record.GetString("auth_username")
+	arg.AuthPassword = secret_record.GetString("auth_password")
+	arg.RootCerts = secret_record.GetString("root_ca")
+	arg.SkipVerify = secret_record.GetBool("skip_verify")
 
-	get_int := func(field string, target *uint64) {
-		res := vql_subsystem.GetIntFromRow(
-			scope, secret_record.Data, field)
-		if res != 0 {
-			*target = res
-		}
-	}
-
-	get_bool := func(field string, target *bool) {
-		res := vql_subsystem.GetStringFromRow(
-			scope, secret_record.Data, field)
-		if res != "" {
-			*target = vql_subsystem.GetBoolFromString(res)
-		}
-	}
-
-	get("server", &arg.Server)
-	get_int("server_port", &arg.ServerPort)
-	get("auth_username", &arg.AuthUsername)
-	get("auth_password", &arg.AuthPassword)
-	get_bool("skip_verify", &arg.SkipVerify)
+	// Optional parameters may be set in the secret.
+	secret_record.UpdateString("from", &arg.From)
 
 	return nil
 }
 
 func (self MailFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:     "mail",
-		Doc:      "Send Email to a remote server.",
-		ArgType:  type_map.AddType(scope, &MailPluginArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.SERVER_ADMIN).Build(),
+		Name:    "mail",
+		Doc:     "Send Email to a remote server.",
+		ArgType: type_map.AddType(scope, &MailPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(
+			acls.NETWORK).Build(),
+		Version: 2,
 	}
 }
 

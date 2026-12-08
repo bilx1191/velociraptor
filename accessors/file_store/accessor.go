@@ -4,15 +4,22 @@ package file_store
 // the generic filestore. This allows us to run globs on the file
 // store regardless of the specific filestore implementation.
 import (
-	"encoding/json"
 	"errors"
-	"io/ioutil"
+	"time"
 
+	"github.com/Velocidex/ordereddict"
 	"www.velocidex.com/golang/velociraptor/accessors"
 	"www.velocidex.com/golang/velociraptor/accessors/file_store_file_info"
+	"www.velocidex.com/golang/velociraptor/acls"
+	"www.velocidex.com/golang/velociraptor/constants"
+	"www.velocidex.com/golang/velociraptor/datastore"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/file_store/path_specs"
+	"www.velocidex.com/golang/velociraptor/json"
+	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/result_sets"
+	"www.velocidex.com/golang/velociraptor/timelines"
 	"www.velocidex.com/golang/velociraptor/uploads"
 	"www.velocidex.com/golang/velociraptor/utils"
 	"www.velocidex.com/golang/velociraptor/utils/files"
@@ -38,12 +45,45 @@ func NewFileStoreFileSystemAccessor(
 	}
 }
 
+type SparseFileStoreFileSystemAccessor struct {
+	FileStoreFileSystemAccessor
+}
+
+func (self SparseFileStoreFileSystemAccessor) Describe() *accessors.AccessorDescriptor {
+	return &accessors.AccessorDescriptor{
+		Name: "fs_sparse",
+		Description: `Provide access to the server's filestore and datastore.
+
+This accessor expands sparse files. Reading from a sparse region will result in zeros being returned.
+`,
+		// All users can read anything from the file_store via the GUI
+		// anyway. See api.vfsFileDownloadHandler
+		Permissions: []acls.ACL_PERMISSION{acls.READ_RESULTS},
+		CallSite:    accessors.NewCallSite(),
+	}
+}
+
 func NewSparseFileStoreFileSystemAccessor(
-	config_obj *config_proto.Config) *FileStoreFileSystemAccessor {
-	return &FileStoreFileSystemAccessor{
-		file_store: file_store.GetFileStore(config_obj),
-		config_obj: config_obj,
-		sparse:     true,
+	config_obj *config_proto.Config) *SparseFileStoreFileSystemAccessor {
+	return &SparseFileStoreFileSystemAccessor{
+		FileStoreFileSystemAccessor: FileStoreFileSystemAccessor{
+			file_store: file_store.GetFileStore(config_obj),
+			config_obj: config_obj,
+			sparse:     true,
+		}}
+}
+
+func (self FileStoreFileSystemAccessor) Describe() *accessors.AccessorDescriptor {
+	return &accessors.AccessorDescriptor{
+		Name: "fs",
+		Description: `Provide access to the server's filestore and datastore.
+
+Many VQL plugins produce references to files stored on the server. This accessor can be used to open those files and read them. Typically references to filestore or datastore files have the "fs:" or "ds:" prefix.
+`,
+		// All users can read anything from the file_store via the GUI
+		// anyway. See api.vfsFileDownloadHandler
+		Permissions: []acls.ACL_PERMISSION{acls.READ_RESULTS},
+		CallSite:    accessors.NewCallSite(),
 	}
 }
 
@@ -75,13 +115,19 @@ func (self FileStoreFileSystemAccessor) Lstat(filename string) (
 	return self.LstatWithOSPath(full_path)
 }
 
-func (self FileStoreFileSystemAccessor) LstatWithOSPath(filename *accessors.OSPath) (
+func (self FileStoreFileSystemAccessor) LstatWithOSPath(
+	filename *accessors.OSPath) (
 	accessors.FileInfo, error) {
 
 	fullpath := path_specs.FromGenericComponentList(filename.Components)
+	err := IsFileAccessible(fullpath)
+	if err != nil {
+		return nil, err
+	}
+
 	lstat, err := self.file_store.StatFile(fullpath)
 	if err != nil {
-		// If it didnt work, we try case insensitive open
+		// If it didn't work, we try case insensitive open
 		corrected_path, err := getCorrectCase(self.file_store, fullpath)
 		if err != nil {
 			return nil, err
@@ -130,9 +176,14 @@ func (self FileStoreFileSystemAccessor) ReadDirWithOSPath(
 	[]accessors.FileInfo, error) {
 
 	fullpath := path_specs.FromGenericComponentList(filename.Components)
+	err := IsFileAccessible(fullpath)
+	if err != nil {
+		return nil, err
+	}
+
 	files, err := self.file_store.ListDirectory(fullpath)
 	if err != nil {
-		// If it didnt work, we try case insensitive
+		// If it didn't work, we try case insensitive
 		corrected_path, err := getCorrectCase(self.file_store, fullpath)
 		if err != nil {
 			return nil, err
@@ -146,11 +197,96 @@ func (self FileStoreFileSystemAccessor) ReadDirWithOSPath(
 
 	var result []accessors.FileInfo
 	for _, f := range files {
-		result = append(result, file_store_file_info.NewFileStoreFileInfo(
-			self.config_obj, f.PathSpec(), f))
+		child_path := f.PathSpec()
+		err := IsFileAccessible(child_path)
+		if err != nil {
+			continue
+		}
+
+		child := file_store_file_info.NewFileStoreFileInfo(
+			self.config_obj, f.PathSpec(), f)
+
+		if !f.IsDir() {
+			// Do this lazily
+			child.DataCB_ = fetchExtraData
+		}
+
+		result = append(result, child)
 	}
 
 	return result, nil
+}
+
+func fetchExtraData(config_obj *config_proto.Config,
+	fullpath api.FSPathSpec) *ordereddict.Dict {
+	desc := paths.DescribePath(fullpath)
+	res := ordereddict.NewDict().
+		Set("Type", desc.Type).
+		Set("PathType", string(desc.PathType))
+
+	file_store_factory := file_store.GetFileStore(config_obj)
+
+	// Decorate the data with additional information depending on what
+	// the file actually is.
+	switch desc.PathType {
+	case paths.RESULT_SET:
+		rs_reader, err := result_sets.NewResultSetReader(
+			file_store_factory, fullpath)
+		if err == nil {
+			stats := rs_reader.Stats()
+			res.Set("Rows", stats.Rows).
+				Set("ModTime", stats.ModTime).
+				Set("Size", stats.UncompressedSize).
+				Set("CompressedSize", stats.CompressedSize)
+		}
+
+	case paths.BULK_DATA:
+		stats, err := file_store_factory.StatFile(fullpath)
+		if err == nil {
+			compressed_size := stats.Size()
+			compressed_fd, ok := stats.(api.CompressedFileInfo)
+			if ok {
+				compressed_size = compressed_fd.RawSize()
+			}
+
+			res.Set("Size", stats.Size()).
+				Set("CompressedSize", compressed_size).
+				Set("LastModified", stats.ModTime()).
+				Set("PathType", fullpath.Type().String())
+		}
+
+	case paths.DATASTORE_OBJECT:
+		db, err := datastore.GetDB(config_obj)
+		if err == nil {
+			// Check if the file is actually there
+			stats, err := db.Stat(
+				config_obj, fullpath.AsDatastorePath())
+			if err == nil {
+				res.Set("Size", stats.Size).
+					Set("Mtime", stats.ModTime())
+			}
+		}
+
+	case paths.TIMED_RESULT_SET:
+		path_manager := paths.NewTimelinePathManager("", fullpath)
+		reader_factory := timelines.TimelineReader{}
+		reader, err := reader_factory.New(
+			config_obj, timelines.UnitTransformer, path_manager)
+		if err == nil {
+			stats := reader.Stat()
+			res.Set("StartTime", time.Unix(0, stats.StartTime)).
+				Set("EndTime", time.Unix(0, stats.EndTime)).
+				Set("Size", stats.Size).
+				Set("Rows", stats.Rows).
+				Set("LastModified", time.Unix(stats.LastModified, 0))
+		}
+	}
+
+	// Extract additional metadata
+	if desc.Decorator != nil {
+		res.MergeFrom(desc.Decorator(fullpath))
+	}
+	return res
 }
 
 func (self FileStoreFileSystemAccessor) Open(filename string) (
@@ -173,7 +309,7 @@ func (self FileStoreFileSystemAccessor) OpenWithOSPath(filename *accessors.OSPat
 	var fullpath api.FSPathSpec
 
 	// It is a data store path
-	if filename.Components[0] == "ds:" {
+	if filename.PathSpec().DelegatePath == "ds:" {
 		ds_path := getDSPathSpec(filename)
 		fullpath = ds_path.AsFilestorePath()
 		switch ds_path.Type() {
@@ -183,8 +319,14 @@ func (self FileStoreFileSystemAccessor) OpenWithOSPath(filename *accessors.OSPat
 		case api.PATH_TYPE_DATASTORE_PROTO:
 			fullpath = fullpath.SetType(api.PATH_TYPE_FILESTORE_DB)
 		}
+
 	} else {
 		fullpath = path_specs.FromGenericComponentList(filename.Components)
+	}
+
+	err := IsFileAccessible(fullpath)
+	if err != nil {
+		return nil, err
 	}
 
 	file, err := self.openFile(fullpath)
@@ -195,7 +337,7 @@ func (self FileStoreFileSystemAccessor) OpenWithOSPath(filename *accessors.OSPat
 		}
 
 		if err != nil {
-			// If it didnt work, we try case insensitive open
+			// If it didn't work, we try case insensitive open
 			corrected_path, err := getCorrectCase(self.file_store, fullpath)
 			if err != nil {
 				return nil, err
@@ -291,7 +433,7 @@ func getIndex(config_obj *config_proto.Config,
 	}
 	defer fd.Close()
 
-	data, err := ioutil.ReadAll(fd)
+	data, err := utils.ReadAllWithLimit(fd, constants.MAX_MEMORY)
 	if err != nil {
 		return nil, err
 	}

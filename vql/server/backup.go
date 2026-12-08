@@ -27,7 +27,7 @@ func (self BackupPlugin) Call(
 	output_chan := make(chan vfilter.Row)
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("backup", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "backup", args)()
 
 		err := vql_subsystem.CheckAccess(scope, acls.SERVER_ADMIN)
 		if err != nil {
@@ -85,6 +85,9 @@ func (self BackupPlugin) Info(scope vfilter.Scope,
 		Name:    "backup",
 		Doc:     "Generates a backup file.",
 		ArgType: type_map.AddType(scope, &BackupPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			ExecutionContext(vql_subsystem.MasterExecutionContext).
+			Permissions(acls.SERVER_ADMIN).Build(),
 	}
 }
 
@@ -104,7 +107,7 @@ func (self RestoreBackupPlugin) Call(
 	output_chan := make(chan vfilter.Row)
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("backup_restore", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "backup_restore", args)()
 
 		err := vql_subsystem.CheckAccess(scope, acls.SERVER_ADMIN)
 		if err != nil {
@@ -171,8 +174,10 @@ func (self RestoreBackupPlugin) Call(
 
 func transformStat(s services.BackupStat) *ordereddict.Dict {
 	result := ordereddict.NewDict().
+		Set("OrgId", s.OrgId).
 		Set("Name", s.Name).
 		Set("Error", "").
+		Set("Warnings", s.Warnings).
 		Set("Message", s.Message)
 
 	if s.Error != nil {
@@ -188,6 +193,10 @@ func (self RestoreBackupPlugin) Info(scope vfilter.Scope,
 		Name:    "backup_restore",
 		Doc:     "Restore state from a backup file.",
 		ArgType: type_map.AddType(scope, &RestoreBackupPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			ExecutionContext(vql_subsystem.MasterExecutionContext).
+			Permissions(acls.SERVER_ADMIN).Build(),
+		Version: 2,
 	}
 }
 

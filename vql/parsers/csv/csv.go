@@ -30,7 +30,6 @@ import (
 	"www.velocidex.com/golang/velociraptor/config"
 	"www.velocidex.com/golang/velociraptor/file_store/csv"
 	"www.velocidex.com/golang/velociraptor/json"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	vfilter "www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -55,18 +54,12 @@ func (self ParseCSVPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("parse_csv", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "parse_csv", args)()
 
 		arg := &ParseCSVPluginArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
 		if err != nil {
 			scope.Log("parse_csv: %s", err.Error())
-			return
-		}
-
-		err = vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
-		if err != nil {
-			scope.Log("parse_csv: %s", err)
 			return
 		}
 
@@ -85,7 +78,11 @@ func (self ParseCSVPlugin) Call(
 				}
 				defer fd.Close()
 
-				csv_reader := csv.NewReader(fd)
+				csv_reader, err := csv.NewReader(fd)
+				if err != nil {
+					scope.Log("parse_csv: %v", err)
+					return
+				}
 				csv_reader.TrimLeadingSpace = true
 				csv_reader.LazyQuotes = true
 
@@ -170,7 +167,7 @@ func (self ParseCSVPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) 
 		Name:     "parse_csv",
 		Doc:      "Parses events from a CSV file.",
 		ArgType:  type_map.AddType(scope, &ParseCSVPluginArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
 	}
 }
 
@@ -184,7 +181,7 @@ func (self _WatchCSVPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("watch_csv", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "watch_csv", args)()
 
 		arg := &ParseCSVPluginArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -193,9 +190,10 @@ func (self _WatchCSVPlugin) Call(
 			return
 		}
 
-		err = vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
+		// Make sure we can actually read the files.
+		err = vql_subsystem.CheckAccess(scope, acls.FILESYSTEM_READ)
 		if err != nil {
-			scope.Log("watch_csv: %s", err)
+			scope.Log("watch_csv: %s", err.Error())
 			return
 		}
 
@@ -234,8 +232,10 @@ func (self _WatchCSVPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap)
 		Name: "watch_csv",
 		Doc: "Watch a CSV file and stream events from it. " +
 			"Note: This is an event plugin which does not complete.",
-		ArgType:  type_map.AddType(scope, &ParseCSVPluginArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		ArgType: type_map.AddType(scope, &ParseCSVPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			Event().
+			Permissions(acls.FILESYSTEM_READ).Build(),
 	}
 }
 
@@ -255,7 +255,7 @@ func (self WriteCSVPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("write_csv", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "write_csv", args)()
 
 		arg := &WriteCSVPluginArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -319,7 +319,7 @@ func (self WriteCSVPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) 
 		Name:     "write_csv",
 		Doc:      "Write a query into a CSV file.",
 		ArgType:  type_map.AddType(scope, &WriteCSVPluginArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_WRITE).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_WRITE).Build(),
 	}
 }
 

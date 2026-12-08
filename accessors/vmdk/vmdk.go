@@ -1,8 +1,8 @@
 package vmdk
 
 import (
+	"errors"
 	"io"
-	"os"
 	"sync"
 
 	"www.velocidex.com/golang/velociraptor/accessors"
@@ -31,7 +31,7 @@ func (self *VMDKFile) Read(buff []byte) (int, error) {
 	defer self.mu.Unlock()
 
 	n, err := self.reader.ReadAt(buff, self.offset)
-	if err != nil {
+	if err != nil && !errors.Is(err, io.EOF) {
 		return 0, err
 	}
 
@@ -47,9 +47,10 @@ func (self *VMDKFile) Seek(offset int64, whence int) (int64, error) {
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	if whence == os.SEEK_SET {
+	switch whence {
+	case io.SeekStart:
 		self.offset = offset
-	} else if whence == os.SEEK_CUR {
+	case io.SeekCurrent:
 		self.offset += offset
 	}
 	return self.offset, nil
@@ -83,7 +84,10 @@ func GetVMDKImage(full_path *accessors.OSPath, scope vfilter.Scope) (
 		pathspec.DelegatePath = pathspec.Path
 		pathspec.DelegateAccessor = "auto"
 		pathspec.Path = "/"
-		full_path.SetPathSpec(pathspec)
+		err := full_path.SetPathSpec(pathspec)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	accessor, err := accessors.GetAccessor(pathspec.DelegateAccessor, scope)
@@ -96,7 +100,11 @@ func GetVMDKImage(full_path *accessors.OSPath, scope vfilter.Scope) (
 }
 
 func init() {
-	accessors.Register("vmdk", zip.NewGzipFileSystemAccessor(
-		accessors.MustNewLinuxOSPath(""), GetVMDKImage),
-		`Allow reading a VMDK file.`)
+	accessors.Register(accessors.DescribeAccessor(
+		zip.NewGzipFileSystemAccessor(
+			accessors.MustNewLinuxOSPath(""), GetVMDKImage),
+		accessors.AccessorDescriptor{
+			Name:        "vmdk",
+			Description: `Allow reading a VMDK file.`,
+		}))
 }

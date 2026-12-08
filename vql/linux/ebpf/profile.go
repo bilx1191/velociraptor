@@ -15,24 +15,35 @@ import (
 func WriteProfile(ctx context.Context,
 	scope vfilter.Scope, output_chan chan vfilter.Row) {
 
-	if gEbpfManager == nil {
+	mu.Lock()
+	ebpf_manager := gEbpfManager
+	mu.Unlock()
+
+	if ebpf_manager == nil {
 		output_chan <- ordereddict.NewDict().
 			Set("Error", "EBPF Manager not initialized yet - run the watch_ebpf() plugin to initialize.")
 
 	} else {
-		stats := gEbpfManager.Stats()
-		idle := ""
-		if stats.NumberOfListeners == 0 {
-			idle = stats.IdleTime.String()
+		stats := ebpf_manager.Stats()
+
+		if len(stats.Listeners) == 0 {
+			output_chan <- ordereddict.NewDict().
+				Set("EBFProgramStatus", stats.EBFProgramStatus).
+				Set("IdleTime", stats.IdleTime.String()).
+				Set("IdleUnloadTimeout", stats.IdleUnloadTimeout.String())
+			return
 		}
 
-		output_chan <- ordereddict.NewDict().
-			Set("EBFProgramStatus", stats.EBFProgramStatus).
-			Set("NumberOfListeners", stats.NumberOfListeners).
-			Set("EIDMonitored", stats.EIDMonitored).
-			Set("IdleTime", idle).
-			Set("IdleUnloadTimeout", stats.IdleUnloadTimeout.String()).
-			Set("EventCount", stats.EventCount)
+		for _, l := range stats.Listeners {
+			output_chan <- ordereddict.NewDict().
+				Set("EBFProgramStatus", stats.EBFProgramStatus).
+				Set("IdleTime", "").
+				Set("IdleUnloadTimeout", stats.IdleUnloadTimeout.String()).
+				Set("PoilcyID", l.PolicyID).
+				Set("Poilcy", l.Policy).
+				Set("EventCount", l.EventCount).
+				Set("EIDMonitored", l.EIDMonitored)
+		}
 	}
 }
 

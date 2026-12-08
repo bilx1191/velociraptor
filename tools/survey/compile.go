@@ -7,6 +7,7 @@ import (
 
 	"www.velocidex.com/golang/velociraptor/config"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/crypto"
 	"www.velocidex.com/golang/velociraptor/services/users"
 	"www.velocidex.com/golang/velociraptor/utils"
 )
@@ -15,15 +16,15 @@ import (
 func (self *ConfigSurvey) Compile() (*config_proto.Config, error) {
 	config_obj := config.GetDefaultConfig()
 
-	if config_obj.Defaults == nil {
-		config_obj.Defaults = &config_proto.Defaults{}
+	if config_obj.Security == nil {
+		config_obj.Security = &config_proto.Security{}
 	}
 
 	cert_expiry, _ := utils.ToInt64(self.CertExpiration)
 	if cert_expiry == 0 {
 		cert_expiry = 1
 	}
-	config_obj.Defaults.CertificateValidityDays = 365 * cert_expiry
+	config_obj.Security.CertificateValidityDays = 365 * cert_expiry
 
 	if self.UseRegistryWriteback {
 		config_obj.Client.WritebackWindows = "HKLM\\SOFTWARE\\Velocidex\\Velociraptor"
@@ -64,7 +65,7 @@ func (self *ConfigSurvey) Compile() (*config_proto.Config, error) {
 	config_obj.GUI.BindPort = uint32(port)
 
 	config_obj.GUI.PublicUrl = fmt.Sprintf(
-		"https://%s:%d/", config_obj.Frontend.Hostname,
+		"https://%s:%d/app/index.html", config_obj.Frontend.Hostname,
 		config_obj.GUI.BindPort)
 
 	config_obj.GUI.Authenticator.Type = "Basic"
@@ -92,13 +93,27 @@ func (self *ConfigSurvey) Compile() (*config_proto.Config, error) {
 		config_obj.GUI.BindPort = 443
 		config_obj.GUI.BindAddress = "0.0.0.0"
 		config_obj.GUI.PublicUrl = fmt.Sprintf(
-			"https://%s/", config_obj.Frontend.Hostname)
+			"https://%s/app/index.html", config_obj.Frontend.Hostname)
 
 		config_obj.Client.ServerUrls = []string{
 			self.getURL(config_obj.Frontend)}
 
 		config_obj.AutocertCertCache = config_obj.Datastore.Location
 
+	}
+
+	// If doesn't hurt to have the mTLS certs in the there just in
+	// case. They won't be used until the server requests them, but it
+	// makes it easy to turn it on later if they are already deployed
+	// with clients.
+	bundle, err := crypto.GenerateServerCert(config_obj, "Client")
+	if err != nil {
+		return nil, fmt.Errorf("Unable to generate certificate: %w", err)
+	}
+
+	config_obj.Client.Crypto = &config_proto.CryptoConfig{
+		ClientCertificate:           bundle.Cert,
+		ClientCertificatePrivateKey: string(bundle.PrivateKey),
 	}
 
 	switch self.DynDNSType {
@@ -139,9 +154,9 @@ func (self *ConfigSurvey) Compile() (*config_proto.Config, error) {
 	}
 
 	if self.ImplementAllowList {
-		config_obj.Defaults.AllowedPlugins = allowed_plugins
-		config_obj.Defaults.AllowedFunctions = allowed_functions
-		config_obj.Defaults.AllowedAccessors = allowed_accessors
+		config_obj.Security.AllowedPlugins = allowed_plugins
+		config_obj.Security.AllowedFunctions = allowed_functions
+		config_obj.Security.AllowedAccessors = allowed_accessors
 	}
 
 	return config_obj, nil
@@ -151,8 +166,9 @@ func (self *ConfigSurvey) DefaultDatastoreLocation() string {
 	switch self.ServerType {
 	case "windows":
 		return "C:\\Windows\\Temp"
-	default:
+	case "linux":
 		return "/opt/velociraptor"
+	default:
+		return self.DatastoreLocation
 	}
-	return self.DatastoreLocation
 }

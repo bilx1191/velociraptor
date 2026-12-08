@@ -147,7 +147,7 @@ func NewFIFOCache(
 
 	// Start the query and populate the _FIFOCache.
 	go func() {
-		// Create a backgroud context to ensure this query
+		// Create a background context to ensure this query
 		// keeps running *after* we are finished. It will
 		// eventually be destroyed when the root scope is
 		// done.
@@ -190,7 +190,7 @@ func (self _FIFOPlugin) Call(ctx context.Context,
 	wg.Add(1)
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("fifo", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "fifo", args)()
 
 		arg := &_FIFOPluginArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -245,10 +245,10 @@ func (self _FIFOPlugin) Info(
 	scope vfilter.Scope,
 	type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name: "fifo",
-		Doc:  "Executes 'query' and cache a number of rows from it. For each invocation we present the set of past rows.",
-
-		ArgType: type_map.AddType(scope, &_FIFOPluginArgs{}),
+		Name:     "fifo",
+		Doc:      "Executes 'query' and cache a number of rows from it. For each invocation we present the set of past rows.",
+		Metadata: vql_subsystem.VQLMetadata().Event().Build(),
+		ArgType:  type_map.AddType(scope, &_FIFOPluginArgs{}),
 	}
 }
 

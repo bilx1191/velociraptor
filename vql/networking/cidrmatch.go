@@ -22,7 +22,7 @@ func (self _CIDRContains) Call(
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("cidr_contains", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "cidr_contains", args)()
 
 	arg := &_CIDRContainsArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -52,8 +52,9 @@ func (self _CIDRContains) Call(
 
 func (self _CIDRContains) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "cidr_contains",
-		ArgType: type_map.AddType(scope, &_CIDRContainsArgs{}),
+		Name:     "cidr_contains",
+		ArgType:  type_map.AddType(scope, &_CIDRContainsArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 

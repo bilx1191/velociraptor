@@ -2,11 +2,11 @@ package file_store_test
 
 import (
 	"errors"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/suite"
 	file_store_accessor "www.velocidex.com/golang/velociraptor/accessors/file_store"
-	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/file_store/path_specs"
@@ -46,8 +46,6 @@ var (
 
 type FSAccessorTest struct {
 	test_utils.TestSuite
-
-	config_obj *config_proto.Config
 }
 
 func (self *FSAccessorTest) TestCaseInsensitive() {
@@ -147,7 +145,8 @@ func (self *FSAccessorTest) TestSparseFiles() {
 
 	buf := make([]byte, 100)
 	n, err := fd.Read(buf)
-	assert.NoError(self.T(), err)
+	assert.Error(self.T(), err)
+	assert.True(self.T(), errors.Is(err, io.EOF))
 
 	assert.Equal(self.T(), string(buf[:n]), "Hello\x00\x00\x00\x00\x00World")
 

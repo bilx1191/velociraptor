@@ -21,7 +21,6 @@ import (
 	"context"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/Velocidex/ordereddict"
 	"github.com/go-errors/errors"
@@ -30,7 +29,6 @@ import (
 	"www.velocidex.com/golang/velociraptor/acls"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/glob"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/velociraptor/vql/psutils"
 	"www.velocidex.com/golang/vfilter"
@@ -56,7 +54,7 @@ func (self GlobPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("glob", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "glob", args)()
 
 		config_obj, ok := vql_subsystem.GetServerConfig(scope)
 		if !ok {
@@ -70,21 +68,11 @@ func (self GlobPlugin) Call(
 			return
 		}
 
-		err = vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
-		if err != nil {
-			scope.Log("glob: %s", err.Error())
-			return
-		}
-
 		accessor, err := accessors.GetAccessor(arg.Accessor, scope)
 		if err != nil {
 			scope.Log("glob: %v", err)
 			return
 		}
-
-		// Expand glob braces over the entire expression - this allows
-		// the alternatives to cover entire paths.
-		globs := glob.ExpandBraces(arg.Globs)
 
 		// Get the root of the glob. If not provided we use the
 		// default root for the accessor.
@@ -100,7 +88,13 @@ func (self GlobPlugin) Call(
 		if root == nil {
 			// Get the default top level path for this accessor.
 			root = accessor_root
+
 		} else {
+
+			// It may be (although unlikely that the root path is
+			// actually a different type than the accessor
+			// specified. In this case, we need to coerce the root
+			// type into the correct accessor.
 			root.Manipulator = accessor_root.Manipulator
 		}
 
@@ -123,44 +117,18 @@ func (self GlobPlugin) Call(
 			}
 		}
 
-		globber := glob.NewGlobber().WithOptions(options)
+		globber := glob.NewGlobber(scope).WithOptions(options)
 		defer globber.Close()
 
 		// If root is not specified we try to find a common
 		// root from the globs.
-		for _, item := range globs {
-
-			if strings.HasPrefix(item, "{") {
-				scope.Log("glob: Glob item appears to be a pathspec. This is deprecated, please use the root arg instead.")
-
-				// This code attempts to emulate the old behavior for
-				// backwards compatibility: The root is taken to be
-				// the base pathspec and the glob is the Path
-				// component.
-				root, err = root.Parse(item)
-				if err != nil {
-					scope.Log("glob: %v", err)
-					return
-				}
-
-				pathspec := root.PathSpec()
-				item = pathspec.Path
-				pathspec.Path = ""
-				root.SetPathSpec(pathspec)
-			}
-
-			item_path, err := root.Parse(item)
-			if err != nil {
-				scope.Log("glob: %v", err)
-				return
-			}
-
-			err = globber.Add(item_path)
+		for _, item := range arg.Globs {
+			err = globber.AddGlob(item, root)
 			if err != nil {
 				// Reject this expression but keep going - there may
 				// be other globs.
 				scope.Log("glob: Rejected glob expression %v: %v",
-					item_path, err)
+					item, err)
 			}
 		}
 
@@ -181,11 +149,12 @@ func (self GlobPlugin) Call(
 
 func (self GlobPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:     "glob",
-		Doc:      "Retrieve files based on a list of glob expressions",
-		ArgType:  type_map.AddType(scope, &GlobPluginArgs{}),
-		Version:  3,
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Name:    "glob",
+		Doc:     "Retrieve files based on a list of glob expressions",
+		ArgType: type_map.AddType(scope, &GlobPluginArgs{}),
+		Version: 3,
+		Metadata: vql_subsystem.VQLMetadata().Permissions(
+			acls.FILESYSTEM_READ).Build(),
 	}
 }
 
@@ -260,7 +229,7 @@ func (self ReadFilePlugin) Call(
 	args *ordereddict.Dict) <-chan vfilter.Row {
 	output_chan := make(chan vfilter.Row)
 
-	defer vql_subsystem.RegisterMonitor("read_file", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "read_file", args)()
 
 	arg := &ReadFileArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -276,13 +245,7 @@ func (self ReadFilePlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("read_file", args)()
-
-		err := vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
-		if err != nil {
-			scope.Log("read_file: %v", err)
-			return
-		}
+		defer vql_subsystem.RegisterMonitor(ctx, "read_file", args)()
 
 		accessor, err := accessors.GetAccessor(arg.Accessor, scope)
 		if err != nil {
@@ -306,10 +269,11 @@ func (self ReadFilePlugin) Name() string {
 
 func (self ReadFilePlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:     "read_file",
-		Doc:      "Read files in chunks.",
-		ArgType:  type_map.AddType(scope, &ReadFileArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Name:    "read_file",
+		Doc:     "Read files in chunks.",
+		ArgType: type_map.AddType(scope, &ReadFileArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(
+			acls.FILESYSTEM_READ).Build(),
 	}
 }
 
@@ -327,7 +291,7 @@ func (self *ReadFileFunction) Call(ctx context.Context,
 	args *ordereddict.Dict) vfilter.Any {
 	arg := &ReadFileFunctionArgs{}
 
-	defer vql_subsystem.RegisterMonitor("read_file", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "read_file", args)()
 
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
 	if err != nil {
@@ -337,12 +301,6 @@ func (self *ReadFileFunction) Call(ctx context.Context,
 
 	if arg.Length == 0 {
 		arg.Length = 4 * 1024 * 1024
-	}
-
-	err = vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
-	if err != nil {
-		scope.Log("read_file: %s", err)
-		return vfilter.Null{}
 	}
 
 	accessor, err := accessors.GetAccessor(arg.Accessor, scope)
@@ -380,7 +338,7 @@ func (self ReadFileFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap
 		Name:     "read_file",
 		Doc:      "Read a file into a string.",
 		ArgType:  type_map.AddType(scope, &ReadFileFunctionArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
 	}
 }
 
@@ -399,16 +357,10 @@ func (self *StatPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("stat", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "stat", args)()
 
 		arg := &StatArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
-		if err != nil {
-			scope.Log("stat: %s", err.Error())
-			return
-		}
-
-		err = vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
 		if err != nil {
 			scope.Log("stat: %s", err.Error())
 			return
@@ -444,7 +396,7 @@ func (self StatPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfi
 		Doc:      "Get file information. Unlike glob() this does not support wildcards.",
 		ArgType:  type_map.AddType(scope, &StatArgs{}),
 		Version:  2,
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
 	}
 }
 
@@ -455,16 +407,10 @@ func (self *StatFunction) Call(
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("stat", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "stat", args)()
 
 	arg := &StatArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
-	if err != nil {
-		scope.Log("stat: %s", err.Error())
-		return vfilter.Null{}
-	}
-
-	err = vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
 	if err != nil {
 		scope.Log("stat: %s", err.Error())
 		return vfilter.Null{}
@@ -493,7 +439,7 @@ func (self StatFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *v
 		Name:     "stat",
 		Doc:      "Get file information. Unlike glob() this does not support wildcards.",
 		ArgType:  type_map.AddType(scope, &StatArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
 	}
 }
 
@@ -503,6 +449,7 @@ func init() {
 	vql_subsystem.RegisterPlugin(
 		vfilter.GenericListPlugin{
 			PluginName: "filesystems",
+			Metadata:   vql_subsystem.VQLMetadata().Build(),
 			Function: func(
 				ctx context.Context,
 				scope vfilter.Scope,

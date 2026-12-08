@@ -12,10 +12,7 @@ message ApiClientACL {
     // server-server comms.
     bool super_user = 21;
 
-    bool all_query = 1 [(sem_type) = {
-            description: "Provides arbitrary query level access.",
-        }];
-
+    // User is allowed to issue API queries.
     bool any_query = 10;
 
     repeated string publish_queues = 2 [(sem_type)= {
@@ -44,6 +41,7 @@ message ApiClientACL {
     bool server_admin = 12;
     bool filesystem_read = 13;
     bool filesystem_write = 14;
+    bool network = 25;
     bool machine_state = 16;
     bool prepare_results = 17;
     bool delete_results = 23;

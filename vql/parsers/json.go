@@ -34,9 +34,10 @@ import (
 	"www.velocidex.com/golang/velociraptor/acls"
 	"www.velocidex.com/golang/velociraptor/artifacts"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/json"
+	json_tools "www.velocidex.com/golang/velociraptor/tools/json"
 	utils "www.velocidex.com/golang/velociraptor/utils"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/velociraptor/vql/functions"
 	"www.velocidex.com/golang/velociraptor/vql/parsers/syslog"
@@ -49,15 +50,18 @@ const (
 )
 
 type ParseJsonFunctionArg struct {
-	Data string `vfilter:"required,field=data,doc=Json encoded string."`
+	Data   string   `vfilter:"required,field=data,doc=Json encoded string."`
+	Schema []string `vfilter:"optional,field=schema,doc=Json schema to use for validation."`
 }
 type ParseJsonFunction struct{}
 
 func (self ParseJsonFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "parse_json",
-		Doc:     "Parse a JSON string into an object.",
-		ArgType: type_map.AddType(scope, &ParseJsonFunctionArg{}),
+		Name:     "parse_json",
+		Doc:      "Parse a JSON string into an object.",
+		ArgType:  type_map.AddType(scope, &ParseJsonFunctionArg{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		Version:  2,
 	}
 }
 
@@ -65,7 +69,7 @@ func (self ParseJsonFunction) Call(
 	ctx context.Context, scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("parse_json", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "parse_json", args)()
 
 	arg := &ParseJsonFunctionArg{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -74,9 +78,22 @@ func (self ParseJsonFunction) Call(
 		return &vfilter.Null{}
 	}
 
+	if len(arg.Schema) > 0 {
+		var options json_tools.ValidationOptions
+		result, errs := json_tools.ParseJsonToObjectWithSchema(
+			arg.Data, arg.Schema, options)
+		if len(errs) > 0 {
+			for _, err := range errs {
+				scope.Log("ERROR:parse_json: %v", err)
+			}
+			return &vfilter.Null{}
+		}
+		return result
+	}
+
 	result, err := utils.ParseJsonToObject([]byte(arg.Data))
 	if err != nil {
-		scope.Log("parse_json: %v", err)
+		scope.Log("parse_json: %v: %v", err, utils.Elide(arg.Data, 100))
 		return &vfilter.Null{}
 	}
 	return result
@@ -86,9 +103,11 @@ type ParseJsonArray struct{}
 
 func (self ParseJsonArray) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "parse_json_array",
-		Doc:     "Parse a JSON string into an array.",
-		ArgType: type_map.AddType(scope, &ParseJsonFunctionArg{}),
+		Name:     "parse_json_array",
+		Doc:      "Parse a JSON string into an array.",
+		ArgType:  type_map.AddType(scope, &ParseJsonFunctionArg{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		Version:  2,
 	}
 }
 
@@ -96,7 +115,7 @@ func (self ParseJsonArray) Call(
 	ctx context.Context, scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("parse_json_array", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "parse_json_array", args)()
 
 	arg := &ParseJsonFunctionArg{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -155,18 +174,12 @@ func (self ParseJsonlPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("parse_jsonl", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "parse_jsonl", args)()
 
 		arg := &ParseJsonlPluginArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
 		if err != nil {
 			scope.Log("parse_jsonl: %s", err.Error())
-			return
-		}
-
-		err = vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
-		if err != nil {
-			scope.Log("parse_jsonl: %s", err)
 			return
 		}
 
@@ -185,7 +198,7 @@ func (self ParseJsonlPlugin) Call(
 		defer fd.Close()
 
 		count := 0
-		reader := bufio.NewReader(fd)
+		reader := bufio.NewReaderSize(fd, constants.BLOCK_SIZE)
 		for {
 			select {
 			case <-ctx.Done():
@@ -256,7 +269,8 @@ func (self ParseJsonlPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap
 		Name:     "parse_jsonl",
 		Doc:      "Parses a line oriented json file.",
 		ArgType:  type_map.AddType(scope, &ParseJsonlPluginArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Version:  2,
 	}
 }
 
@@ -270,18 +284,25 @@ func (self ParseJsonArrayPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("parse_json_array", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "parse_json_array", args)()
 
 		result := ParseJsonArray{}.Call(ctx, scope, args)
 		result_value := reflect.Indirect(reflect.ValueOf(result))
 		result_type := result_value.Type()
 		if result_type.Kind() == reflect.Slice {
 			for i := 0; i < result_value.Len(); i++ {
+				item := result_value.Index(i).Interface()
+				item_dict, ok := item.(*ordereddict.Dict)
+				if !ok {
+					item_dict = ordereddict.NewDict().
+						Set("_value", item)
+				}
+
 				select {
 				case <-ctx.Done():
 					return
 
-				case output_chan <- result_value.Index(i).Interface():
+				case output_chan <- item_dict:
 				}
 			}
 		}
@@ -293,9 +314,11 @@ func (self ParseJsonArrayPlugin) Call(
 
 func (self ParseJsonArrayPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:    "parse_json_array",
-		Doc:     "Parses events from a line oriented json file.",
-		ArgType: type_map.AddType(scope, &ParseJsonFunctionArg{}),
+		Name:     "parse_json_array",
+		Doc:      "Parses events from a line oriented json file.",
+		ArgType:  type_map.AddType(scope, &ParseJsonFunctionArg{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		Version:  2,
 	}
 }
 
@@ -559,7 +582,7 @@ func (self WriteJSONPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("write_jsonl", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "write_jsonl", args)()
 
 		arg := &WriteJSONPluginArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -611,7 +634,7 @@ func (self WriteJSONPlugin) Call(
 			defer writer.Flush()
 
 		default:
-			scope.Log("write_csv: Unsupported accessor for writing %v", arg.Accessor)
+			scope.Log("write_jsonl: Unsupported accessor for writing %v", arg.Accessor)
 			return
 		}
 
@@ -634,8 +657,8 @@ func (self WriteJSONPlugin) Call(
 
 				serialized, err := json.Marshal(row)
 				if err == nil {
-					writer.Write(serialized)
-					writer.Write(lf)
+					_, _ = writer.Write(serialized)
+					_, _ = writer.Write(lf)
 				}
 
 				select {
@@ -656,7 +679,8 @@ func (self WriteJSONPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap)
 		Name:     "write_jsonl",
 		Doc:      "Write a query into a JSONL file.",
 		ArgType:  type_map.AddType(scope, &WriteJSONPluginArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_WRITE).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_WRITE).Build(),
+		Version:  2,
 	}
 }
 
@@ -664,10 +688,12 @@ type WatchJsonlPlugin struct{}
 
 func (self WatchJsonlPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:     "watch_jsonl",
-		Doc:      "Watch a jsonl file and stream events from it.",
-		ArgType:  type_map.AddType(scope, &syslog.ScannerPluginArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Name:    "watch_jsonl",
+		Doc:     "Watch a jsonl file and stream events from it.",
+		ArgType: type_map.AddType(scope, &syslog.ScannerPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			Event().
+			Permissions(acls.FILESYSTEM_READ).Build(),
 	}
 }
 
@@ -678,16 +704,10 @@ func (self WatchJsonlPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("watch_jsonl", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "watch_jsonl", args)()
 
 		arg := &syslog.ScannerPluginArgs{}
 		err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
-		if err != nil {
-			scope.Log("watch_jsonl: %v", err)
-			return
-		}
-
-		err = vql_subsystem.CheckFilesystemAccess(scope, arg.Accessor)
 		if err != nil {
 			scope.Log("watch_jsonl: %v", err)
 			return
@@ -698,6 +718,13 @@ func (self WatchJsonlPlugin) Call(
 		client_config_obj, ok := artifacts.GetConfig(scope)
 		if !ok {
 			scope.Log("watch_jsonl: unable to get config")
+			return
+		}
+
+		// Make sure we can actually read the files.
+		err = vql_subsystem.CheckAccess(scope, acls.FILESYSTEM_READ)
+		if err != nil {
+			scope.Log("watch_jsonl: %v", err)
 			return
 		}
 

@@ -8,6 +8,7 @@ import (
 
 	"github.com/Velocidex/amsi"
 	"github.com/Velocidex/ordereddict"
+	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	vfilter "www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -28,7 +29,8 @@ func (self _AMSIFunction) Call(
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("amsi", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "amsi", args)()
+	defer utils.RecoverVQL(scope)
 
 	arg := &_AMSIFunctionArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -81,8 +83,9 @@ func (self _AMSIFunction) Call(
 
 func (self _AMSIFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "amsi",
-		ArgType: type_map.AddType(scope, &_AMSIFunctionArgs{}),
+		Name:     "amsi",
+		ArgType:  type_map.AddType(scope, &_AMSIFunctionArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 

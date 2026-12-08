@@ -32,6 +32,8 @@ type NotebookManager struct {
 	SuperTimelineWriterFactory timelines.ISuperTimelineWriter
 	SuperTimelineAnnotator     timelines.ISuperTimelineAnnotator
 	AttachmentManager          AttachmentManager
+
+	BackupProvider NotebookBackupProvider
 }
 
 func (self *NotebookManager) GetNotebook(
@@ -74,11 +76,16 @@ func (self *NotebookManager) NewNotebook(
 	in.Creator = username
 	in.CreatedTime = utils.GetTime().Now().Unix()
 	in.ModifiedTime = in.CreatedTime
+	in.Version = self.Store.GetNextVersion()
 
 	// Allow hunt notebooks to be created with a specified hunt ID.
 	if !strings.HasPrefix(in.NotebookId, "N.H.") &&
 		!strings.HasPrefix(in.NotebookId, "N.F.") &&
 		!strings.HasPrefix(in.NotebookId, "N.E.") {
+		in.NotebookId = NewNotebookId()
+	}
+
+	if in.NotebookId == "" {
 		in.NotebookId = NewNotebookId()
 	}
 
@@ -105,6 +112,7 @@ func (self *NotebookManager) UpdateNotebook(
 	}
 
 	in.ModifiedTime = utils.GetTime().Now().Unix()
+	in.Version = self.Store.GetNextVersion()
 
 	psuedo_artifact, out, err := CalculateNotebookArtifact(
 		ctx, self.config_obj, in)
@@ -285,6 +293,17 @@ func NewNotebookManagerService(
 		annotator,
 		NewAttachmentManager(config_obj, store),
 	)
+
+	notebook_service.BackupProvider = NotebookBackupProvider{
+		notebook_manager: notebook_service,
+		config_obj:       config_obj,
+	}
+
+	// Global Notebooks can be backed up.
+	backup_service, err := services.GetBackupService(config_obj)
+	if err == nil {
+		backup_service.Register(&notebook_service.BackupProvider)
+	}
 
 	return notebook_service, notebook_service.Start(ctx, config_obj, wg)
 }

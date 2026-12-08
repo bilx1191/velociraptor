@@ -18,7 +18,7 @@
 
   The filesystem is the ultimate source of truth for the cache.
 
-  1. ListChildren of an uncached directory: Deledate to the
+  1. ListChildren of an uncached directory: Delegate to the
      FileBaseDataStore and cache the results.
 
   2. SetData of a data file (e.g. /a/b/c.json.db):
@@ -120,7 +120,6 @@ type MemcacheFileDataStore struct {
 
 	writer chan *Mutation
 	ctx    context.Context
-	cancel func()
 
 	started bool
 }
@@ -141,7 +140,7 @@ func (self *MemcacheFileDataStore) invalidateDirCache(
 		md, pres := self.cache.dir_cache.Get(path)
 		if pres && !md.IsFull() {
 			key_path := AsDatastoreDirectory(self, config_obj, urn)
-			self.cache.dir_cache.Remove(key_path)
+			_ = self.cache.dir_cache.Remove(key_path)
 		}
 		urn = urn.Dir()
 	}
@@ -236,7 +235,11 @@ func (self *MemcacheFileDataStore) processMutation(mutation *Mutation) {
 	metricIdleWriters.Dec()
 	switch mutation.op {
 	case MUTATION_OP_SET_SUBJECT:
-		writeContentToFile(self, mutation.org_config_obj, mutation.urn, mutation.data)
+		err := writeContentToFile(self, mutation.org_config_obj, mutation.urn, mutation.data)
+		if err != nil {
+			logger := logging.GetLogger(mutation.org_config_obj, &logging.FrontendComponent)
+			logger.Error("MemcacheFileDataStore: processMutation: %v", err)
+		}
 		self.invalidateDirCache(mutation.org_config_obj, mutation.urn)
 
 		// Call the completion function once we hit
@@ -246,7 +249,12 @@ func (self *MemcacheFileDataStore) processMutation(mutation *Mutation) {
 		}
 
 	case MUTATION_OP_DEL_SUBJECT:
-		file_based_imp.DeleteSubject(mutation.org_config_obj, mutation.urn)
+		err := file_based_imp.DeleteSubject(mutation.org_config_obj, mutation.urn)
+		if err != nil {
+			logger := logging.GetLogger(mutation.org_config_obj, &logging.FrontendComponent)
+			logger.Error("MemcacheFileDataStore: processMutation: %v", err)
+		}
+
 		self.invalidateDirCache(mutation.org_config_obj, mutation.urn.Dir())
 
 		// Call the completion function once we hit
@@ -284,7 +292,10 @@ func (self *MemcacheFileDataStore) GetSubject(
 		metricDataLRUMiss.Inc()
 
 		// Store it in the cache for next time.
-		self.cache.SetData(config_obj, urn, serialized_content)
+		err = self.cache.SetData(config_obj, urn, serialized_content)
+		if err != nil {
+			return err
+		}
 
 		// Unmarshal the data into the message.
 		return unmarshalData(serialized_content, urn, message)
@@ -458,6 +469,11 @@ func (self *MemcacheFileDataStore) DeleteSubject(
 	return nil
 }
 
+func (self *MemcacheFileDataStore) Stat(config_obj *config_proto.Config,
+	urn api.DSPathSpec) (api.FileInfo, error) {
+	return file_based_imp.Stat(config_obj, urn)
+}
+
 func (self *MemcacheFileDataStore) DeleteSubjectWithCompletion(
 	config_obj *config_proto.Config,
 	urn api.DSPathSpec, completion func()) error {
@@ -508,7 +524,7 @@ func (self *MemcacheFileDataStore) ListChildren(
 	config_obj *config_proto.Config,
 	urn api.DSPathSpec) ([]api.DSPathSpec, error) {
 
-	// No locking here!  This function encompases the fast memcache
+	// No locking here!  This function encompasses the fast memcache
 	// **and** the slow filesystem. Locking here will deadlock on the
 	// slow filesystem.
 
@@ -565,9 +581,9 @@ func (self *MemcacheFileDataStore) GetBuffer(
 	}
 
 	metricDataLRUMiss.Inc()
-	self.cache.SetData(config_obj, urn, bulk_data)
+	err = self.cache.SetData(config_obj, urn, bulk_data)
 
-	return bulk_data, nil
+	return bulk_data, err
 }
 
 // Needed to support RawDataStore interface.
@@ -615,7 +631,7 @@ func get_file_dir_metadata(
 	// Check if the top level directory contains metadata.
 	path := AsDatastoreDirectory(db, config_obj, urn)
 
-	// Fast path - the directory exists in the cache. NOTE: We dont
+	// Fast path - the directory exists in the cache. NOTE: We don't
 	// need to maintain the directories on the filesystem as the
 	// FileBaseDataStore already does this. If DirectoryMetadata
 	// exists in the cache then it must reflect the current state of
@@ -626,7 +642,7 @@ func get_file_dir_metadata(
 	}
 
 	// We have no cached metadata object. We can create one but this
-	// will just cause more filesystem activity because we dont know
+	// will just cause more filesystem activity because we don't know
 	// what files exist in order to construct a new DirectoryMetadata.
 	// Since DirectoryMetadata caches are only used for ListChildren()
 	// calls, there is no point us filling the metadata in advance of
@@ -641,7 +657,10 @@ func get_file_dir_metadata(
 		md, pres := dir_cache.Get(path)
 		if pres && !md.IsFull() {
 			key_path := AsDatastoreDirectory(db, config_obj, urn)
-			dir_cache.Remove(key_path)
+			err := dir_cache.Remove(key_path)
+			if err != nil {
+				return nil, err
+			}
 		}
 		urn = urn.Dir()
 	}
@@ -696,7 +715,7 @@ func StartMemcacheFileService(
 
 	memcache_file_db, ok := db.(*MemcacheFileDataStore)
 	if !ok {
-		// If it not a MemcacheFileDataStore so we dont need to do
+		// If it not a MemcacheFileDataStore so we don't need to do
 		// anything to it.
 		return nil
 	}

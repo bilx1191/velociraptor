@@ -14,6 +14,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/api"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/crypto"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	file_store_api "www.velocidex.com/golang/velociraptor/file_store/api"
@@ -21,13 +22,16 @@ import (
 	"www.velocidex.com/golang/velociraptor/file_store/test_utils"
 	"www.velocidex.com/golang/velociraptor/grpc_client"
 	"www.velocidex.com/golang/velociraptor/json"
-	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/result_sets"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
 	"www.velocidex.com/golang/velociraptor/vtesting"
 	"www.velocidex.com/golang/velociraptor/vtesting/assert"
+
+	// For info plugin
+	_ "www.velocidex.com/golang/velociraptor/vql/tools"
 )
 
 var (
@@ -35,14 +39,14 @@ var (
 name: Server.Audit.Logs
 type: SERVER_EVENT
 `}
+
+	FALSE = false
 )
 
 // Tests the public API endpoints
 type GeneralAPITest struct {
 	test_utils.TestSuite
-
-	client_config *config_proto.Config
-	username      string
+	username string
 }
 
 func (self *GeneralAPITest) SetupTest() {
@@ -97,6 +101,7 @@ func (self *GeneralAPITest) TestQuery() {
 	err := user_manager.SetUser(self.Ctx, &api_proto.VelociraptorUser{
 		Name: self.username,
 	})
+	assert.NoError(self.T(), err)
 
 	// Make the user a reader on the root org.
 	err = services.GrantUserToOrg(self.Ctx,
@@ -215,6 +220,7 @@ func (self *GeneralAPITest) TestVFSGetBuffer() {
 	err = user_manager.SetUser(self.Ctx, &api_proto.VelociraptorUser{
 		Name: self.username,
 	})
+	assert.NoError(self.T(), err)
 
 	// Make the user a reader on the root org.
 	err = services.GrantUserToOrg(self.Ctx,
@@ -237,10 +243,10 @@ func (self *GeneralAPITest) TestVFSGetBuffer() {
 		Length:     100,
 	}
 
-	buf, err := client.VFSGetBuffer(self.Ctx, message)
+	_, err = client.VFSGetBuffer(self.Ctx, message)
 	assert.Error(self.T(), err)
 	assert.Contains(self.T(), err.Error(),
-		"PermissionDenied desc = User is not allowed to view the VFS")
+		"PermissionDenied desc = User is not allowed to access")
 
 	// Give permission and try again.
 	err = services.GrantUserToOrg(self.Ctx,
@@ -251,9 +257,97 @@ func (self *GeneralAPITest) TestVFSGetBuffer() {
 		})
 	assert.NoError(self.T(), err)
 
-	buf, err = client.VFSGetBuffer(self.Ctx, message)
+	buf, err := client.VFSGetBuffer(self.Ctx, message)
 	assert.NoError(self.T(), err)
 	assert.Equal(self.T(), string(buf.Data), "Hello")
+}
+
+func (self *GeneralAPITest) TestVFSGetBufferSparse() {
+	// Create a sparse file that contains "HelloWorld"
+	filename := path_specs.FromGenericComponentList([]string{"sparse_upload.txt"}).
+		SetType(file_store_api.PATH_TYPE_FILESTORE_ANY)
+	filename_idx := filename.SetType(file_store_api.PATH_TYPE_FILESTORE_SPARSE_IDX)
+
+	file_store_factory := file_store.GetFileStore(self.ConfigObj)
+
+	w, err := file_store_factory.WriteFile(filename)
+	assert.NoError(self.T(), err)
+	w.Write([]byte("HelloWorld"))
+	w.Close()
+
+	// Only 10 bytes are written to the filestore.
+	stat_file, err := file_store_factory.StatFile(filename)
+	assert.NoError(self.T(), err)
+	assert.Equal(self.T(), stat_file.Size(), int64(10))
+
+	w, err = file_store_factory.WriteFile(filename_idx)
+	assert.NoError(self.T(), err)
+
+	// Original offset refers to the offset in the remote sparse file.
+	// file offset refers to the offset within the filestore file
+	w.Write([]byte(`
+{
+ "ranges": [
+  {
+   "file_offset": 0,
+   "original_offset": 0,
+   "file_length": 5,
+   "length": 5
+  },
+  {
+   "file_offset": 5,
+   "original_offset": 5,
+   "length": 5,
+   "file_length": 0
+  },
+  {
+   "file_offset": 5,
+   "original_offset": 10,
+   "file_length": 5,
+   "length": 5
+  }
+ ]
+}`)) // This represents: Hello<.....>World with the gap being sparse.
+	w.Close()
+
+	// Create the user
+	user_manager := services.GetUserManager()
+	err = user_manager.SetUser(self.Ctx, &api_proto.VelociraptorUser{
+		Name: self.username,
+	})
+	assert.NoError(self.T(), err)
+
+	// Make the user a reader on the root org.
+	err = services.GrantUserToOrg(self.Ctx,
+		utils.GetSuperuserName(self.ConfigObj),
+		self.username,
+		[]string{"root"}, &acl_proto.ApiClientACL{
+			Roles: []string{"reader"},
+		})
+	assert.NoError(self.T(), err)
+
+	client, closer, err := grpc_client.Factory.GetAPIClient(
+		self.Ctx, grpc_client.API_User, self.ConfigObj)
+	assert.NoError(self.T(), err)
+
+	defer closer()
+
+	// Read padded buffer this should default to padding = true
+	buf, err := client.VFSGetBuffer(self.Ctx, &api_proto.VFSFileBuffer{
+		Components: filename.Components(),
+		Length:     100,
+	})
+	assert.NoError(self.T(), err)
+	assert.Equal(self.T(), string(buf.Data), "Hello\x00\x00\x00\x00\x00World")
+
+	// Read unpadded buffer
+	buf, err = client.VFSGetBuffer(self.Ctx, &api_proto.VFSFileBuffer{
+		Components: filename.Components(),
+		Length:     100,
+		Padding:    &FALSE,
+	})
+	assert.NoError(self.T(), err)
+	assert.Equal(self.T(), string(buf.Data), "HelloWorld")
 }
 
 func (self *GeneralAPITest) TestPushEvents() {
@@ -268,6 +362,7 @@ func (self *GeneralAPITest) TestPushEvents() {
 	err = user_manager.SetUser(self.Ctx, &api_proto.VelociraptorUser{
 		Name: self.username,
 	})
+	assert.NoError(self.T(), err)
 
 	// Make the user a reader on the root org.
 	err = services.GrantUserToOrg(self.Ctx,
@@ -281,6 +376,7 @@ func (self *GeneralAPITest) TestPushEvents() {
 
 	message := &api_proto.PushEventRequest{
 		Artifact: "Server.Audit.Logs",
+		ClientId: constants.VELOCIRAPTOR_SERVER_CLIENT_ID,
 		Jsonl:    append([]byte(`{"foo": "bar"}`), '\n'),
 		Rows:     1,
 	}
@@ -309,10 +405,9 @@ func (self *GeneralAPITest) TestPushEvents() {
 	assert.NoError(self.T(), err)
 
 	// Lets check if it is there.
-
 	path_manager := artifacts.NewArtifactPathManagerWithMode(
-		self.ConfigObj, "server", "", "Server.Audit.Logs",
-		paths.MODE_SERVER_EVENT)
+		self.ConfigObj, constants.VELOCIRAPTOR_SERVER_CLIENT_ID, "",
+		"Server.Audit.Logs", artifact_modes.MODE_SERVER_EVENT)
 
 	file_store_factory := file_store.GetFileStore(self.ConfigObj)
 	rs_reader, err := result_sets.NewResultSetReaderWithOptions(

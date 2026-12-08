@@ -39,7 +39,7 @@ func (self *StripFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("strip", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "strip", args)()
 
 	arg := &StripArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -66,9 +66,11 @@ func (self *StripFunction) Call(ctx context.Context,
 
 func (self StripFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "strip",
-		Doc:     "Strip a prefix or suffix from a string.",
-		ArgType: type_map.AddType(scope, &StripArgs{}),
+		Name:     "strip",
+		Doc:      "Strip a prefix or suffix from a string.",
+		ArgType:  type_map.AddType(scope, &StripArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		Version:  2,
 	}
 }
 
@@ -84,7 +86,7 @@ func (self *SubStrFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("substr", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "substr", args)()
 
 	arg := &SubStrArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -122,9 +124,10 @@ func (self *SubStrFunction) Call(ctx context.Context,
 
 func (self *SubStrFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "substr",
-		Doc:     "Create a substring from a string",
-		ArgType: type_map.AddType(scope, &SubStrArgs{}),
+		Name:     "substr",
+		Doc:      "Create a substring from a string",
+		ArgType:  type_map.AddType(scope, &SubStrArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 

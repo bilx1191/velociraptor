@@ -8,6 +8,9 @@ import VeloPagedTable, {
     TablePaginationControl,
     TransformViewer,
 } from '../core/paged-table.jsx';
+
+import VeloTable, { getFormatter } from '../core/table.jsx';
+
 import Navbar from 'react-bootstrap/Navbar';
 import ButtonGroup from 'react-bootstrap/ButtonGroup';
 import Button from 'react-bootstrap/Button';
@@ -19,7 +22,6 @@ import OfflineCollectorWizard from './offline-collector.jsx';
 import DeleteNotebookDialog from '../notebooks/notebook-delete.jsx';
 import ExportNotebook from '../notebooks/export-notebook.jsx';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
-import { HotKeys } from "react-hotkeys";
 import { withRouter } from "react-router-dom";
 import { runArtifact, getNotebookId } from "./utils.jsx";
 import Spinner from '../utils/spinner.jsx';
@@ -29,6 +31,7 @@ import UserConfig from '../core/user.jsx';
 import VeloForm from '../forms/form.jsx';
 import AddFlowToHuntDialog from './flows-add-to-hunt.jsx';
 import { EditNotebook } from '../notebooks/new-notebook.jsx';
+import TransactionDialog from "./transactions.jsx";
 
 import {CancelToken} from 'axios';
 
@@ -48,7 +51,9 @@ const SLIDE_STATES = [{
 export class DeleteFlowDialog extends React.PureComponent {
     static propTypes = {
         client: PropTypes.object,
-        flow: PropTypes.object,
+        flows: PropTypes.array,
+
+        // onClose(ok bool) -> did the user select to delete
         onClose: PropTypes.func.isRequired,
     }
 
@@ -66,35 +71,48 @@ export class DeleteFlowDialog extends React.PureComponent {
 
     startDeleteFlow = () => {
         let client_id = this.props.client && this.props.client.client_id;
-        let flow_id = this.props.flow && this.props.flow.session_id;
+        let flow_ids = _.map(this.props.flows, x=>x.session_id);
 
-        if (flow_id && client_id) {
+        if (!_.isEmpty(flow_ids) && client_id) {
             this.setState({loading: true});
             runArtifact("server",   // This collection happens on the server.
                         "Server.Utils.DeleteFlow",
-                        {FlowId: flow_id,
+                        {FlowIds: JSON.stringify(flow_ids),
                          ClientId: client_id,
                          Sync: "Y",
                          ReallyDoIt: "Y"}, ()=>{
-                             this.props.onClose();
+                             this.props.onClose(true);
                              this.setState({loading: false});
                          }, this.source.token);
         }
     }
 
     render() {
-        let collected_artifacts = this.props.flow.artifacts_with_results || [];
-        let artifacts = collected_artifacts.join(",");
-        let total_bytes = this.props.flow.total_uploaded_bytes/1024/1024 || 0;
-        let total_rows = this.props.flow.total_collected_rows || 0;
         return (
-            <Modal show={true} onHide={this.props.onClose}>
+            <Modal show={true}
+                   size="lg"
+                   dialogClassName="modal-90w"
+                   onHide={this.props.onClose}>
               <Modal.Header closeButton>
-            <Modal.Title>{T("Permanently delete collection")}</Modal.Title>
+            <Modal.Title>{T("Permanently delete collections")}</Modal.Title>
               </Modal.Header>
               <Modal.Body>
-                {T("ArtifactDeletionDialog", this.props.flow.session_id,
-                   artifacts, total_bytes, total_rows)}
+                <div className="delete-flow-table">
+                  <VeloTable
+                    rows={this.props.flows}
+                    columns={["session_id", "artifacts_with_results",
+                              "total_collected_rows", "total_uploaded_bytes"]}
+                    column_renderers={{
+                        artifacts_with_results: flowRowRenderer.Artifacts,
+                        total_uploaded_bytes: getFormatter("mb"),
+                    }}
+                    header_renderers={{session_id: "FlowId",
+                                       artifacts_with_results: "Artifacts",
+                                       total_collected_rows: "Rows",
+                                       total_uploaded_bytes: "Bytes",
+                                      }}
+                  />
+                </div>
               </Modal.Body>
               <Modal.Footer>
                 <Button variant="secondary" onClick={this.props.onClose}>
@@ -131,7 +149,11 @@ export class SaveCollectionDialog extends React.PureComponent {
 
     startSaveFlow = () => {
         let client_id = this.props.client && this.props.client.client_id;
-        let specs = this.props.flow.request.specs;
+        let flow_id = this.props.flow && this.props.flow.session_id;
+        if (!client_id || !flow_id) {
+            return;
+        }
+
         let type = "CLIENT";
         if (client_id==="server") {
             type = "SERVER";
@@ -141,7 +163,8 @@ export class SaveCollectionDialog extends React.PureComponent {
         runArtifact("server",   // This collection happens on the server.
                     "Server.Utils.SaveFavoriteFlow",
                     {
-                        Specs: JSON.stringify(specs),
+                        FlowId: flow_id,
+                        ClientId: client_id,
                         Name: this.state.name,
                         Description: this.state.description,
                         Type: type,
@@ -193,6 +216,7 @@ class FlowsList extends React.Component {
     static propTypes = {
         client: PropTypes.object,
         setSelectedFlow: PropTypes.func,
+        setMultiSelectedFlow: PropTypes.func,
         selected_flow: PropTypes.object,
         collapseToggle: PropTypes.func,
 
@@ -213,6 +237,7 @@ class FlowsList extends React.Component {
         version: {version: 0},
         slider: 0,
         transform: undefined,
+        multiSelectedFlows: [],
     }
 
     incrementVersion = () => {
@@ -222,10 +247,30 @@ class FlowsList extends React.Component {
     componentDidMount = () => {
         this.source = CancelToken.source();
         this.interval = setInterval(this.incrementVersion, POLL_TIME);
+        this.setStateFromRouter();
+    }
 
-        let slider = SLIDE_STATES[this.state.slider];
-        this.props.collapseToggle(slider.level);
+    componentWillUnmount() {
+        this.source.cancel("unmounted");
+        if (this.interval) {
+            clearInterval(this.interval);
+        }
+    }
 
+    // Set the table in focus when the component mounts for the first time.
+    componentDidUpdate = (prevProps, prevState, rootNode) => {
+        let selected_flow = this.props.selected_flow &&
+            this.props.selected_flow.session_id;
+        let prev_selection = prevProps.selected_flow &&
+            prevProps.selected_flow.session_id;
+
+        if(selected_flow != prev_selection) {
+            this.setStateFromRouter();
+        }
+        return false;
+    }
+
+    setStateFromRouter = ()=>{
         let action = this.props.match && this.props.match.params &&
             this.props.match.params.flow_id;
 
@@ -240,40 +285,49 @@ class FlowsList extends React.Component {
         }
 
         if (action === "new") {
-            let specs = {};
-            specs[name] = {};
+            // Special handling for the offline collector builder.
+            if(name==="Server.Utils.CreateCollector") {
+                this.setState({showOfflineWizard: true});
+                return;
+            }
 
+            let params_json = this.props.match && this.props.match.params &&
+                this.props.match.params.params_json;
+            let flow_params = {};
+
+            if(params_json) {
+                try {
+                    flow_params = JSON.parse(
+                        decodeURIComponent(params_json));
+                } catch(e) {
+                    console.log("Error parsing params_json ", e, params_json);
+                };
+            }
+
+            let specs = flow_params.specs || {};
+            if(_.isEmpty(specs)) {
+                specs[name] = {};
+            }
+
+            let env = _.map(specs[name], (v, k)=>{
+                return {key: k, value: str(v)};
+            });
+
+            // Create a fake flow so we can pretend to copy it.
             let initial_flow = {
                 request: {
                     client_id: client_id,
                     artifacts: [name],
+                    specs: [{artifact: name, parameters: {env: env}}],
                 },
             };
+
             this.setState({
                 showNewFromRouterWizard: true,
                 client_id: client_id,
                 initial_flow: initial_flow,
             });
             this.props.history.push("/collected/" + client_id);
-        }
-    }
-
-    componentWillUnmount() {
-        this.source.cancel("unmounted");
-        if (this.interval) {
-            clearInterval(this.interval);
-        }
-    }
-
-    // Set the table in focus when the component mounts for the first time.
-    componentDidUpdate = (prevProps, prevState, rootNode) => {
-        let selected_flow = this.props.selected_flow && this.props.selected_flow.session_id;
-        if (!this.state.initialized_from_parent && selected_flow) {
-            const el = document.getElementById(selected_flow);
-            if (el) {
-                this.setState({initialized_from_parent: true});
-                el.focus();
-            }
         }
     }
 
@@ -293,22 +347,19 @@ class FlowsList extends React.Component {
 
     cancelButtonClicked = () => {
         let client_id = this.props.selected_flow && this.props.selected_flow.client_id;
-        let flow_id = this.props.selected_flow && this.props.selected_flow.session_id;
+        let flow_ids = {};
 
-        if (client_id && flow_id) {
+        _.each(this.state.multiSelectedFlows, x=>{
+            flow_ids[x.session_id] = true;
             api.post("v1/CancelFlow", {
-                client_id: client_id, flow_id: flow_id
+                client_id: client_id, flow_id: x.session_id,
             }, this.source.token).then((response) => {
-                this.incrementVersion();
+                delete flow_ids[x.session_id];
+                if(_.isEmpty(flow_ids)) {
+                    this.incrementVersion();
+                };
             });
-        }
-    }
-
-    gotoTab = (tab) => {
-        let client_id = this.props.selected_flow && this.props.selected_flow.client_id;
-        let selected_flow = this.props.selected_flow && this.props.selected_flow.session_id;
-        this.props.history.push(
-            "/collected/" + client_id + "/" + selected_flow + "/" + tab);
+        });
     }
 
     setFullScreen = () => {
@@ -330,70 +381,94 @@ class FlowsList extends React.Component {
         this.props.collapseToggle(SLIDE_STATES[next_slide].level);
     };
 
+    // Copying the collection needs to put the request into the
+    // GUI. If the request is too large, the flow can not be copied
+    // with the GUI (you can still use a notebook or the API).
     copyCollection = ()=> {
-        let selected_flows = this.props.selected_flow &&
-            this.props.selected_flow.artifacts_with_results;
+        // Get the full flow request so we can copy it into the
+        // GUI. The selected flow's parameters are truncated for
+        // display.
+        let flow_id = this.props.selected_flow &&
+            this.props.selected_flow.session_id;
+        let client_id = this.props.selected_flow &&
+            this.props.selected_flow.client_id;
 
-        // Special handling for offline collector
-        if (_.isEqual(selected_flows, ["Server.Utils.CreateCollector"])) {
-            let specs = this.props.selected_flow.request &&
-                this.props.selected_flow.request.specs;
+        if (!flow_id || !client_id) {
+            return;
+        }
 
-            if (!_.isArray(specs) || specs.length != 1) {
-                specs = [];
+        api.get("v1/GetFlowDetails", {
+            flow_id: flow_id,
+            client_id: client_id,
+            include_full_request: true,
+        }, this.source.token).then((response) => {
+            if (response.cancel) {
+                return;
+            };
+
+            let flow = response.data.context;
+            let selected_flows = flow && flow.artifacts_with_results;
+
+            // Special handling for offline collector
+            if (_.isEqual(selected_flows, ["Server.Utils.CreateCollector"])) {
+                let specs = flow.request && flow.request.specs;
+
+                if (!_.isArray(specs) || specs.length != 1) {
+                    specs = [];
+                }
+
+                this.setState({
+                    offlineSpecs: specs[0].parameters,
+                    showOfflineWizard: true});
+
+                return;
             }
 
             this.setState({
-                offlineSpecs: specs[0].parameters,
-                showOfflineWizard: true});
-        } else {
-            this.setState({showCopyWizard: true});
-        }
+                full_request: flow,
+                showCopyWizard: true,
+            });
+        });
     };
 
     render() {
         let tab = this.props.match && this.props.match.params &&
             this.props.match.params.tab;
         let client_id = this.props.client && this.props.client.client_id;
-        let selected_flow = this.props.selected_flow && this.props.selected_flow.session_id;
+        let selected_flow = this.props.selected_flow &&
+            this.props.selected_flow.session_id;
         let username = this.context &&
             this.context.traits && this.context.traits.username;
         let router_flow_id = this.props.match && this.props.match.params &&
             this.props.match.params.flow_id;
 
-        const selectRow = {
+        let selectRow = {
             mode: "radio",
             clickToSelect: true,
             hideSelectColumn: true,
             classes: "row-selected",
             onSelect: row=>{
-                this.props.setSelectedFlow(row._Flow);
-                this.setState({selectedFlowId: row._id});
+                if(row) {
+                    this.props.setSelectedFlow(row._Flow);
+                    this.setState({selectedFlowId: row._id});
+                }
             },
-            selected: [this.state.selectedFlowId],
+            onMultiSelect: rows=>{
+                let flows = [];
+                _.each(rows, x=>{
+                    if(x && !_.isEmpty(x._Flow)) {
+                        flows.push(x._Flow);
+                    }
+                });
+                this.setState({multiSelectedFlows: flows});
+            },
+            isSelectedCB: (row, idx)=>{
+                return row.FlowId === selected_flow;
+            },
         };
 
         // When running on the server we have some special GUI.
         let isServer = client_id === "server";
-        let KeyMap = {
-            GOTO_RESULTS: {
-                name: "Display server dashboard",
-                sequence: "r",
-            },
-            GOTO_LOGS: "l",
-            GOTO_OVERVIEW: "o",
-            GOTO_UPLOADS: "u",
-            COLLECT: "c",
-        };
-
-        let keyHandlers={
-            GOTO_RESULTS: (e)=>this.gotoTab("results"),
-            GOTO_LOGS: (e)=>this.gotoTab("logs"),
-            GOTO_UPLOADS: (e)=>this.gotoTab("uploads"),
-            GOTO_OVERVIEW: (e)=>this.gotoTab("overview"),
-            COLLECT: ()=>this.setState({showWizard: true}),
-        };
-
         let transform = this.state.transform || {};
 
         return (
@@ -402,9 +477,16 @@ class FlowsList extends React.Component {
               { this.state.showDeleteWizard &&
                 <DeleteFlowDialog
                   client={this.props.client}
-                  flow={this.props.selected_flow}
-                  onClose={e=>{
+                  flows={this.state.multiSelectedFlows}
+                  onClose={ok=>{
                       this.setState({showDeleteWizard: false});
+                      if(ok) {
+                          this.setState({
+                              selectedFlowId: undefined,
+                              multiSelectedFlows: [],
+                          });
+                          this.props.setSelectedFlow({});
+                      };
                       this.incrementVersion();
                   }}/>
               }
@@ -434,7 +516,7 @@ class FlowsList extends React.Component {
               { this.state.showCopyWizard &&
                 <NewCollectionWizard
                   client={this.props.client}
-                  baseFlow={this.props.selected_flow}
+                  baseFlow={this.state.full_request}
                   onCancel={(e) => this.setState({showCopyWizard: false})}
                   onResolve={this.setCollectionRequest} />
               }
@@ -477,6 +559,15 @@ class FlowsList extends React.Component {
                 />
               }
 
+              { this.state.showTransactionsDialog &&
+                <TransactionDialog
+                  onClose={e=>{
+                      this.setState({showTransactionsDialog: false});
+                      this.incrementVersion();
+                  }}
+                  flow={this.props.selected_flow}
+                />}
+
               <Navbar className="flow-toolbar">
                 <ButtonGroup>
                   <ToolTip tooltip={T("New Collection")}>
@@ -504,8 +595,9 @@ class FlowsList extends React.Component {
                     </Button>
                   </ToolTip>
                   <ToolTip tooltip={T("Cancel Artifact Collection")}>
-                    <Button disabled={this.props.selected_flow.state === "FINISHED" ||
-                                      this.props.selected_flow.state === "ERROR"}
+                    <Button disabled={this.state.multiSelectedFlows.length < 2 &&
+                                      (this.props.selected_flow.state === "FINISHED" ||
+                                       this.props.selected_flow.state === "ERROR")}
                             onClick={this.cancelButtonClicked}
                             variant="default">
                       <FontAwesomeIcon icon="stop"/>
@@ -545,7 +637,7 @@ class FlowsList extends React.Component {
                               }}
                               variant="default">
                         <FontAwesomeIcon icon="user" />
-                        <span className="sr-only">{T("Show only my hunts")}</span>
+                        <span className="sr-only">{T("Show only my collections")}</span>
                       </Button>
                     </ToolTip>
                     :
@@ -556,11 +648,19 @@ class FlowsList extends React.Component {
                               }}
                               variant="default">
                         <FontAwesomeIcon icon="user-large-slash" />
-                        <span className="sr-only">{T("Show all hunts")}</span>
+                        <span className="sr-only">{T("Show all collections")}</span>
                       </Button>
                     </ToolTip>
                   }
-
+                  { this.props.selected_flow &&
+                    this.props.selected_flow.transactions_outstanding ?
+                    <ToolTip tooltip={T("Resume Uploads")}>
+                      <Button onClick={()=>this.setState({showTransactionsDialog: true})}
+                              variant="default">
+                        <FontAwesomeIcon icon="repeat" />
+                        <span className="sr-only">{T("Resume Uploads")}</span>
+                      </Button>
+                    </ToolTip> : <></> }
                   { isServer &&
                     <ToolTip tooltip={T("Build offline collector")}>
                       <Button onClick={() => this.setState({showOfflineWizard: true})}
@@ -651,28 +751,26 @@ class FlowsList extends React.Component {
               </Navbar>
 
               <div className="fill-parent no-margins toolbar-margin selectable">
-                <HotKeys keyMap={KeyMap} handlers={keyHandlers}>
-                  <VeloPagedTable
-                    url="v1/GetClientFlows"
-                    params={{client_id: client_id}}
-                    translate_column_headers={true}
-                    prevent_transformations={{
-                        Mb: true, Rows: true,
-                        State: true, "Last Active": true}}
-                    selectRow={selectRow}
-                    renderers={flowRowRenderer}
-                    version={this.state.version}
-                    no_spinner={true}
-                    row_classes={rowClassRenderer(router_flow_id)}
-                    transform={this.state.transform}
-                    setTransform={x=>{
-                        this.setState({transform: x});
-                    }}
-                    no_toolbar={true}
-                    name={"GetClientFlows" + client_id}
-                    setPageState={x=>this.setState({page_state: x})}
-                  />
-                </HotKeys>
+                <VeloPagedTable
+                  url="v1/GetClientFlows"
+                  params={{client_id: client_id}}
+                  translate_column_headers={true}
+                  prevent_transformations={{
+                      Mb: true, Rows: true,
+                      State: true, "Last Active": true}}
+                  selectRow={selectRow}
+                  renderers={flowRowRenderer}
+                  version={this.state.version}
+                  no_spinner={true}
+                  row_classes={rowClassRenderer(router_flow_id)}
+                  transform={this.state.transform}
+                  setTransform={x=>{
+                      this.setState({transform: x});
+                  }}
+                  no_toolbar={true}
+                  name={"GetClientFlows" + client_id}
+                  setPageState={x=>this.setState({page_state: x})}
+                />
               </div>
             </>
         );
@@ -696,7 +794,7 @@ const stateRenderer = (cell, row) => {
         result = <FontAwesomeIcon icon="hourglass"/>;
 
     } else if (cell === "IN_PROGRESS") {
-        // An error occured but the flow is still running.
+        // An error occurred but the flow is still running.
         if(row && row._Flow && row._Flow.status) {
             result = <>
                        <FontAwesomeIcon icon="person-running"/>&nbsp;
@@ -770,4 +868,20 @@ export class SimpleFlowsList extends React.Component {
             </>
         );
     }
+};
+
+const str = x=>{
+    if(_.isNumber(x)) {
+        return x.toString();
+    }
+
+    if(_.isString(x)) {
+        return x;
+    };
+
+    if(_.isUndefined(x)) {
+        return x;
+    }
+
+    return JSON.stringify(x);
 };

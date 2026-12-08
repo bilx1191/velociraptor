@@ -40,7 +40,7 @@ type HumanizeFunction struct{}
 func (self *HumanizeFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
-	defer vql_subsystem.RegisterMonitor("humanize", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "humanize", args)()
 
 	arg := &HumanizeArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -66,9 +66,11 @@ func (self *HumanizeFunction) Call(ctx context.Context,
 
 func (self HumanizeFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "humanize",
-		Doc:     "Format items in human readable way.",
-		ArgType: type_map.AddType(scope, &HumanizeArgs{}),
+		Name:     "humanize",
+		Doc:      "Format items in human readable way.",
+		ArgType:  type_map.AddType(scope, &HumanizeArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		Version:  2,
 	}
 }
 

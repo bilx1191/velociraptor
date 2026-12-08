@@ -8,7 +8,6 @@ import (
 	"www.velocidex.com/golang/velociraptor/acls"
 	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/services"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -29,7 +28,7 @@ func (self DeleteClientPlugin) Call(ctx context.Context,
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("client_delete", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "client_delete", args)()
 
 		arg := &DeleteClientArgs{}
 
@@ -89,7 +88,7 @@ func (self DeleteClientPlugin) Call(ctx context.Context,
 			}
 		}()
 
-		err = client_info_manager.DeleteClient(ctx, arg.ClientId, principal,
+		_ = client_info_manager.DeleteClient(ctx, arg.ClientId, principal,
 			progress, arg.ReallyDoIt)
 
 		close(progress)
@@ -102,10 +101,12 @@ func (self DeleteClientPlugin) Call(ctx context.Context,
 func (self DeleteClientPlugin) Info(
 	scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:     "client_delete",
-		Doc:      "Delete all information related to a client. ",
-		ArgType:  type_map.AddType(scope, &DeleteClientArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.DELETE_RESULTS).Build(),
+		Name:    "client_delete",
+		Doc:     "Delete all information related to a client. ",
+		ArgType: type_map.AddType(scope, &DeleteClientArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			ExecutionContext(vql_subsystem.MasterExecutionContext).
+			Permissions(acls.SERVER_ADMIN).Build(),
 	}
 }
 

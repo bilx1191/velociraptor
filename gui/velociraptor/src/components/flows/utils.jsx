@@ -12,7 +12,8 @@ const requestToParameters = (request) => {
         let parameters = {};
         _.each(request.specs, spec=>{
             let artifact_parameters = {};
-            _.each(spec.parameters.env, param=>{
+            let env = spec.parameters && spec.parameters.env;
+            _.each(env, param=>{
                 artifact_parameters[param.key] = param.value;
             });
             if (spec.max_batch_wait) {
@@ -23,6 +24,9 @@ const requestToParameters = (request) => {
             }
             if (spec.cpu_limit) {
                 artifact_parameters["cpu_limit"] = spec.cpu_limit;
+            }
+            if (spec.timeout) {
+                artifact_parameters["timeout"] = spec.timeout;
             }
 
             parameters[spec.artifact] = artifact_parameters;
@@ -79,6 +83,8 @@ const runArtifact = (client_id, artifact, params, on_success, token)=>{
                 // can stop polling.
                 clearInterval(recursive_download_interval);
                 on_success(context);
+            }).catch(e=>{
+                clearInterval(recursive_download_interval);
             });
         }, POLL_TIME);
     });

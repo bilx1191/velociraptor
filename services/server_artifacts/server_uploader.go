@@ -12,13 +12,16 @@ import (
 	"github.com/go-errors/errors"
 	"www.velocidex.com/golang/velociraptor/accessors"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	crypto_proto "www.velocidex.com/golang/velociraptor/crypto/proto"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/uploader"
 	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/uploads"
 	"www.velocidex.com/golang/velociraptor/utils"
+	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
 )
 
@@ -43,7 +46,7 @@ func (self *ServerUploader) Upload(
 	ctime time.Time,
 	btime time.Time,
 	mode os.FileMode,
-	reader io.Reader) (*uploads.UploadResponse, error) {
+	reader io.ReadSeeker) (result *uploads.UploadResponse, err error) {
 
 	if !mode.IsRegular() {
 		return nil, fmt.Errorf("%w: Directories not supported",
@@ -58,13 +61,14 @@ func (self *ServerUploader) Upload(
 		store_as_name = filename
 	}
 
-	cached, pres, closer := uploads.DeduplicateUploads(scope, store_as_name)
-	defer closer()
-	if pres {
-		return cached, nil
+	result, closer := uploads.DeduplicateUploads(
+		accessor, scope, store_as_name)
+	defer closer(result)
+	if result != nil {
+		return result, nil
 	}
 
-	result, err := self.FileStoreUploader.Upload(ctx, scope, filename,
+	result, err = self.FileStoreUploader.Upload(ctx, scope, filename,
 		accessor, store_as_name, expected_size,
 		mtime, atime, ctime, btime, mode, reader)
 	if err != nil {
@@ -104,20 +108,22 @@ func (self *ServerUploader) Upload(
 
 	row := ordereddict.NewDict().
 		Set("Timestamp", timestamp).
-		Set("ClientId", "server").
+		Set("ClientId", constants.VELOCIRAPTOR_SERVER_CLIENT_ID).
 		Set("VFSPath", result.Path).
 		Set("UploadName", store_as_name.String()).
 		Set("Accessor", "fs").
 		Set("Size", result.Size).
 		Set("UploadedSize", result.Size)
 
+	principal := vql_subsystem.GetPrincipal(scope)
+
 	err = journal.PushRowsToArtifact(ctx, self.config_obj,
 		[]*ordereddict.Dict{row},
-		"System.Upload.Completion",
-		"server", self.session_id,
-	)
-
-	uploads.CacheUploadResult(scope, store_as_name, result)
+		artifacts.UPLOAD_COMPLETION.
+			WithSuperUser().WithFrom(principal).
+			WithClientId(constants.VELOCIRAPTOR_SERVER_CLIENT_ID).
+			WithFlowId(self.session_id))
+	closer(result)
 	return result, err
 }
 

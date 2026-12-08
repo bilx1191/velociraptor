@@ -21,6 +21,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/file_store/directory"
 	"www.velocidex.com/golang/velociraptor/logging"
@@ -53,7 +54,7 @@ var (
 	metricTotalSyncWrites = promauto.NewCounter(
 		prometheus.CounterOpts{
 			Name: "memcache_filestore_total_sync_writes",
-			Help: "Total number of syncronous writer operations done on the memcache filestore",
+			Help: "Total number of synchronous writer operations done on the memcache filestore",
 		})
 
 	metricTotalWrites = promauto.NewCounter(
@@ -80,8 +81,12 @@ var (
 			Help: "Total number of bytes writen on the delegate filestore",
 		})
 
+	metricConcurrency = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "memcache_filestore_writer_concurrency",
+		Help: "The total number of currently executing client receive operations",
+	})
+
 	currentlyFlushingError = errors.New("CurrentlyFlushingError")
-	notTimeToFlushError    = errors.New("notTimeToFlushError")
 
 	currentlyShuttingDownError = errors.New("currentlyShuttingDownError")
 )
@@ -131,7 +136,7 @@ type MemcacheFileWriter struct {
 	flushing bool
 
 	// All writers need to receive a concurrency slot before
-	// performing IO - this ensures we do not have too many inflight
+	// performing IO - this ensures we do not have too many in-flight
 	// IOPs at the same time and allows us to control pressure on the
 	// delegate filestore.
 	concurrency *utils.Concurrency
@@ -201,14 +206,36 @@ func (self *MemcacheFileWriter) Update(data []byte, offset int64) error {
 	return writer.Update(data, offset)
 }
 
+func (self *MemcacheFileWriter) WriteCompressed(
+	data []byte,
+	logical_offset uint64,
+	uncompressed_size int) (int, error) {
+	if uncompressed_size > constants.MAX_MEMORY_LARGE {
+		return 0, utils.MemoryError
+	}
+
+	uncompressed, err := utils.UncompressWithLimit(
+		context.Background(), data, int64(uncompressed_size))
+	if err != nil {
+		return 0, err
+	}
+
+	return self.Write(uncompressed)
+}
+
 // Writes go to memory first.
-func (self *MemcacheFileWriter) Write(data []byte) (int, error) {
+func (self *MemcacheFileWriter) Write(data []byte) (n int, err error) {
 	defer api.Instrument("write", "MemcacheFileWriter", nil)()
 
 	// Try to keep our memory use down - Try to flush the store. This
 	// has to happen without holding the lock on this writer in case
 	// this writer needs to be flushed too.
-	defer self.owner.ReduceMemoryToLimit()
+	defer func() {
+		err1 := self.owner.ReduceMemoryToLimit()
+		if err1 != nil && err == nil {
+			err = err1
+		}
+	}()
 
 	self.mu.Lock()
 	defer self.mu.Unlock()
@@ -378,6 +405,7 @@ func (self *MemcacheFileWriter) _Flush(async bool) error {
 	if len(completions) == 0 &&
 		!self.closed &&
 		!truncated && self.buffer.Len() == 0 {
+		self.flushing = false
 		return nil
 	}
 
@@ -387,10 +415,11 @@ func (self *MemcacheFileWriter) _Flush(async bool) error {
 
 	// Flush in the foreground and wait until the data hits the disk.
 	if !async {
-
 		self.mu.Unlock()
 		self._FlushSync(buffer.Bytes(), truncated, completions)
 		self.mu.Lock()
+
+		self.flushing = false
 
 		return nil
 	}
@@ -475,7 +504,12 @@ func (self *MemcacheFileWriter) _FlushSync(
 	defer writer.Close()
 
 	if truncate {
-		writer.Truncate()
+		err := writer.Truncate()
+		if err != nil {
+			logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)
+			logger.Error("MemcacheFileWriter: Unable to truncare file %v: %v", self.key, err)
+			return
+		}
 	}
 
 	metricCachedBytes.Sub(float64(len(data)))
@@ -513,7 +547,7 @@ type MemcacheFileStore struct {
 	// successive writes are merged into larger ones.
 	min_age time.Duration
 
-	// Maxmimum time a closed writer will be kept in memory.
+	// Maximum time a closed writer will be kept in memory.
 	max_age time.Duration
 
 	closed bool
@@ -558,11 +592,16 @@ func NewMemcacheFileStore(
 		data_cache: make(map[string]*MemcacheFileWriter),
 		concurrency: utils.NewConcurrencyControl(
 			int(max_writers), time.Hour),
-		max_age:           time.Duration(max_age) * time.Millisecond,
-		min_age:           time.Duration(ttl) * time.Millisecond,
-		pool:              pond.NewPool(int(max_writers)),
+		max_age: time.Duration(max_age) * time.Millisecond,
+		min_age: time.Duration(ttl) * time.Millisecond,
+		pool: pond.NewPool(int(max_writers),
+			pond.WithContext(ctx),
+			pond.WithQueueSize(2),
+			pond.WithoutPanicRecovery()),
 		target_memory_use: target_memory_use,
 	}
+
+	result.concurrency.SetGauge(metricConcurrency)
 
 	// It is very useful to inspect the writer states.
 	debug.RegisterProfileWriter(debug.ProfileWriterInfo{
@@ -643,7 +682,7 @@ func (self *MemcacheFileStore) WriteFileWithCompletion(
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	// The entire filestore is closed due to shutdown, we dont accept
+	// The entire filestore is closed due to shutdown, we don't accept
 	// more writers.
 	if self.closed {
 		return nil, currentlyShuttingDownError
@@ -684,7 +723,7 @@ func (self *MemcacheFileStore) WriteFileWithCompletion(
 		result.AddCompletion(completion)
 	}
 
-	// Turn the call into syncronous if our memory is exceeded.
+	// Turn the call into synchronous if our memory is exceeded.
 	err := self.reduceMemoryToLimit()
 	if err != nil {
 		return nil, err
@@ -720,7 +759,7 @@ func (self *MemcacheFileStore) reduceMemoryToLimit() error {
 	})
 
 	for _, w := range sizes {
-		// Flush synchrously while pushing back against our
+		// Flush synchronously while pushing back against our
 		// caller. This ensures when we return from here there is
 		// enough space to keep writing.
 		err := w.FlushSync()
@@ -754,7 +793,7 @@ func (self *MemcacheFileStore) Flush() {
 
 	// Force all writers to flush now.
 	for _, writer := range self.data_cache {
-		writer.FlushSync()
+		_ = writer.FlushSync()
 	}
 
 	logger := logging.GetLogger(self.config_obj, &logging.FrontendComponent)

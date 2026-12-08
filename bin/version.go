@@ -21,13 +21,13 @@ import (
 	"fmt"
 	"runtime/debug"
 
-	"github.com/Velocidex/yaml/v2"
 	"github.com/alecthomas/kingpin/v2"
 	"www.velocidex.com/golang/velociraptor/config"
+	"www.velocidex.com/golang/velociraptor/utils/yaml"
 )
 
 var (
-	version = app.Command("version", "Report client version.")
+	version = app.Command("version", "Report the binary version and build information.")
 )
 
 func init() {

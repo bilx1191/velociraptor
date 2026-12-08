@@ -27,7 +27,9 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 	"www.velocidex.com/golang/velociraptor/acls"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/services"
+	"www.velocidex.com/golang/velociraptor/utils"
 )
 
 func (self *ApiServer) GetClientMetadata(
@@ -44,7 +46,7 @@ func (self *ApiServer) GetClientMetadata(
 
 	user_name := user_record.Name
 	permissions := acls.READ_RESULTS
-	if in.ClientId == "server" {
+	if in.ClientId == constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
 		permissions = acls.SERVER_ADMIN
 	}
 
@@ -72,15 +74,12 @@ func (self *ApiServer) GetClientMetadata(
 		return nil, Status(self.verbose, err)
 	}
 
-	for _, k := range client_metadata.Keys() {
-		v, _ := client_metadata.GetString(k)
-		if v != "" {
-			result.Items = append(result.Items,
-				&api_proto.ClientMetadataItem{
-					Key:   k,
-					Value: v,
-				})
-		}
+	for _, i := range client_metadata.Items() {
+		result.Items = append(result.Items,
+			&api_proto.ClientMetadataItem{
+				Key:   i.Key,
+				Value: utils.ToString(i.Value),
+			})
 	}
 
 	return result, nil
@@ -100,6 +99,9 @@ func (self *ApiServer) SetClientMetadata(
 
 	user_name := user_record.Name
 	permissions := acls.LABEL_CLIENT
+	if in.ClientId == constants.VELOCIRAPTOR_SERVER_CLIENT_ID {
+		permissions = acls.SERVER_ADMIN
+	}
 	perm, err := services.CheckAccess(org_config_obj, user_name, permissions)
 	if !perm || err != nil {
 		return nil, PermissionDenied(err,
@@ -123,7 +125,8 @@ func (self *ApiServer) SetClientMetadata(
 		}
 	}
 
-	err = client_info_manager.SetMetadata(ctx, in.ClientId, metadata, user_name)
+	err = client_info_manager.SetMetadata(
+		ctx, in.ClientId, metadata, user_name)
 	return &emptypb.Empty{}, Status(self.verbose, err)
 }
 

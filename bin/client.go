@@ -23,6 +23,7 @@ import (
 	"os"
 	"sync"
 
+	"www.velocidex.com/golang/velociraptor/config"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	crypto_utils "www.velocidex.com/golang/velociraptor/crypto/utils"
 	"www.velocidex.com/golang/velociraptor/executor"
@@ -50,7 +51,7 @@ func doClient() error {
 		}
 	}
 
-	ctx, cancel := install_sig_handler()
+	ctx, cancel := Install_sig_handler()
 	defer cancel()
 
 	// Include the writeback in the client's configuration.
@@ -63,6 +64,15 @@ func doClient() error {
 		return fmt.Errorf("Unable to load config file: %w", err)
 	}
 
+	err = InstallAuditlogger()
+	if err != nil {
+		return err
+	}
+
+	// Make sure that we have a valid client config. This strips out
+	// any potential non-client elements. Prevents weird services from
+	// starting if we actually got the server config.
+	config_obj = config.GetClientConfig(config_obj)
 	return RunClient(ctx, config_obj)
 }
 
@@ -82,7 +92,11 @@ func RunClient(
 
 		lwg.Add(1)
 		go func() {
-			runClientOnce(subctx, lwg, config_obj)
+			err := runClientOnce(subctx, lwg, config_obj)
+			if err != nil {
+				logger := logging.GetLogger(config_obj, &logging.ClientComponent)
+				logger.Error("<red>runClientOnce Error:</> %v", err)
+			}
 			cancel()
 		}()
 
@@ -131,10 +145,10 @@ func runClientOnce(
 	}
 
 	sm, err := startup.StartClientServices(ctx, config_obj, on_error)
-	defer sm.Close()
 	if err != nil {
 		return err
 	}
+	defer sm.Close()
 
 	exe, err := executor.NewClientExecutor(ctx, writeback.ClientId, config_obj)
 	if err != nil {

@@ -120,7 +120,7 @@ func NewCryptoManager(
 		limiter:             rate.NewLimiter(rate.Limit(limit_rate), 100),
 	}
 
-	result.unauthenticated_lru.SetTTL(time.Second * 60)
+	_ = result.unauthenticated_lru.SetTTL(time.Second * 60)
 	result.unauthenticated_lru.SkipTTLExtensionOnHit(true)
 
 	go func() {
@@ -220,8 +220,7 @@ func decryptSymmetric(
 func (self *CryptoManager) getAuthState(
 	config_obj *config_proto.Config,
 	cipher_metadata *crypto_proto.CipherMetadata,
-	serialized_cipher []byte,
-	cipher_properties *crypto_proto.CipherProperties) (bool, error) {
+	serialized_cipher []byte) (bool, error) {
 
 	// Verify the cipher signature using the certificate known for
 	// the sender.
@@ -233,7 +232,7 @@ func (self *CryptoManager) getAuthState(
 		// key was added without one.
 		public_key, pres = self.Resolver.GetPublicKey(config_obj, client_id)
 		if !pres {
-			// We dont know who we are talking to so we can not trust
+			// We don't know who we are talking to so we can not trust
 			// them.
 			return false,
 				fmt.Errorf("No cert found for %s", cipher_metadata.Source)
@@ -366,7 +365,7 @@ func (self *CryptoManager) Decrypt(
 		cipher_metadata.Source, msg_info.OrgId)
 
 	msg_info.Authenticated, err = self.getAuthState(
-		org_config_obj, cipher_metadata, serialized_cipher, cipher_properties)
+		org_config_obj, cipher_metadata, serialized_cipher)
 
 	// Make sure the message source is set from the cipher_metadata
 	// overriding the internal Source. The source is cryptographically
@@ -391,7 +390,7 @@ func (self *CryptoManager) Decrypt(
 		return msg_info, nil
 	}
 
-	self.unauthenticated_lru.Set(
+	_ = self.unauthenticated_lru.Set(
 		msg_info.Source,
 		&_Cipher{
 			cipher_metadata:   cipher_metadata,
@@ -454,9 +453,9 @@ func (self *CryptoManager) extractMessageInfo(
 
 // Serialize, compress and encrypt a single message list proto. NOTE:
 // When the client sends back bulk data, they pack messages into the
-// MessageList proto and call this function. Since they dont know in
+// MessageList proto and call this function. Since they don't know in
 // advance how large the compressed size is going to be, they need to
-// send multiple MessageList protos, each compressed separatly until
+// send multiple MessageList protos, each compressed separately until
 // there are enough to send.
 func (self *CryptoManager) EncryptMessageList(
 	message_list *crypto_proto.MessageList,

@@ -9,7 +9,6 @@ import (
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/velociraptor/vql/functions"
 	"www.velocidex.com/golang/vfilter"
@@ -34,7 +33,7 @@ func (self TimelinePlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("timeline", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "timeline", args)()
 
 		err := vql_subsystem.CheckAccess(scope, acls.READ_RESULTS)
 		if err != nil {
@@ -111,10 +110,13 @@ func (self TimelinePlugin) Call(
 
 func (self TimelinePlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:     "timeline",
-		Doc:      "Read a timeline. You can create a timeline with the timeline_add() function",
-		ArgType:  type_map.AddType(scope, &TimelinePluginArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.READ_RESULTS).Build(),
+		Name:    "timeline",
+		Doc:     "Read a timeline. You can create a timeline with the timeline_add() function",
+		ArgType: type_map.AddType(scope, &TimelinePluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			ExecutionContext(vql_subsystem.MasterExecutionContext).
+			Permissions(acls.READ_RESULTS).Build(),
+		Version: 2,
 	}
 }
 
@@ -132,7 +134,7 @@ func (self TimelineListPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("timelines", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "timelines", args)()
 
 		err := vql_subsystem.CheckAccess(scope, acls.READ_RESULTS)
 		if err != nil {
@@ -182,10 +184,6 @@ func (self TimelineListPlugin) Call(
 		}
 
 		for _, item := range timelines {
-			timelines := []string{}
-			for _, t := range item.Timelines {
-				timelines = append(timelines, t.Id)
-			}
 			select {
 			case <-ctx.Done():
 				return
@@ -199,10 +197,12 @@ func (self TimelineListPlugin) Call(
 
 func (self TimelineListPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:     "timelines",
-		Doc:      "List all timelines in a notebook",
-		ArgType:  type_map.AddType(scope, &TimelineListPluginArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.READ_RESULTS).Build(),
+		Name:    "timelines",
+		Doc:     "List all timelines in a notebook",
+		ArgType: type_map.AddType(scope, &TimelineListPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			ExecutionContext(vql_subsystem.MasterExecutionContext).
+			Permissions(acls.READ_RESULTS).Build(),
 	}
 }
 

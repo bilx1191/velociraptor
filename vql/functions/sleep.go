@@ -2,8 +2,9 @@ package functions
 
 import (
 	"context"
-	"math/rand"
 	"time"
+
+	"www.velocidex.com/golang/velociraptor/utils/rand"
 
 	"github.com/Velocidex/ordereddict"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
@@ -22,7 +23,7 @@ func (self *SleepFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("sleep", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "sleep", args)()
 
 	arg := &SleepArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -50,9 +51,10 @@ func (self *SleepFunction) Call(ctx context.Context,
 
 func (self *SleepFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "sleep",
-		Doc:     "Sleep for the specified number of seconds. Always returns true.",
-		ArgType: type_map.AddType(scope, &SleepArgs{}),
+		Name:     "sleep",
+		Doc:      "Sleep for the specified number of seconds. Always returns true.",
+		ArgType:  type_map.AddType(scope, &SleepArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -82,9 +84,10 @@ func (self *RandFunction) Call(ctx context.Context,
 
 func (self RandFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "rand",
-		Doc:     "Selects a random number.",
-		ArgType: type_map.AddType(scope, &RandArgs{}),
+		Name:     "rand",
+		Doc:      "Selects a random number.",
+		ArgType:  type_map.AddType(scope, &RandArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 

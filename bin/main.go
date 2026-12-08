@@ -26,10 +26,12 @@ import (
 	"runtime/trace"
 	"time"
 
+	"errors"
+
 	kingpin "github.com/alecthomas/kingpin/v2"
-	errors "github.com/go-errors/errors"
 	"www.velocidex.com/golang/velociraptor/config"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/logging"
 	vsurvey "www.velocidex.com/golang/velociraptor/tools/survey"
 	"www.velocidex.com/golang/velociraptor/utils"
@@ -53,13 +55,11 @@ var (
 	api_config_path = app.Flag("api_config", "The API configuration file.").
 			Short('a').String()
 
-	override_flag = app.Flag("config_override", "A json object to override the config.").
-			Short('o').String()
-
 	run_as = app.Flag("runas", "Run as this username's ACLs").String()
 
 	artifact_definitions_dir = app.Flag(
-		"definitions", "A directory containing artifact definitions").String()
+		"definitions", "A directory containing artifact definitions").
+		Short('D').String()
 
 	no_color_flag = app.Flag("nocolor", "Disable color output").Bool()
 
@@ -134,7 +134,8 @@ func main() {
 		os.Exit(s)
 	})
 
-	args := os.Args[1:]
+	args, err := transformArgv(os.Args[1:])
+	kingpin.FatalIfError(err, "Command line.")
 
 	// If no args are given check if there is an embedded config
 	// with autoexec.
@@ -150,10 +151,14 @@ func main() {
 			args = append(args, post...)
 			Prelog("Autoexec with parameters: %v", args)
 		}
+
+		if errors.Is(err, utils.EmbeddedConfigError) {
+			kingpin.FatalIfError(err, "EmbeddedConfigError")
+		}
 	}
 
 	// Log the actual argv that will be run.
-	err := logArgv(append([]string{os.Args[0]}, args...))
+	err = logArgv(append([]string{os.Args[0]}, args...))
 	if err != nil {
 		fmt.Printf("Error sending to the event log: %v\n", err)
 	}
@@ -176,13 +181,13 @@ func main() {
 	APIConfigLoader = new(config.Loader).WithVerbose(*verbose_flag).
 		WithTempdir(*tempdir_flag).
 		WithApiLoader(*api_config_path).
-		WithEnvApiLoader("VELOCIRAPTOR_API_CONFIG").
+		WithEnvApiLoader(constants.VELOCIRAPTOR_API_CONFIG).
 		WithCustomValidator("Validator maybe_unlock_api_config",
 			maybe_unlock_api_config).
 		WithFileLoader(*config_path).
 		WithEmbedded(*embedded_config_path).
-		WithEnvLoader("VELOCIRAPTOR_CONFIG").
-		WithEnvLiteralLoader("VELOCIRAPTOR_LITERAL_CONFIG").
+		WithEnvLoader(constants.VELOCIRAPTOR_CONFIG).
+		WithEnvLiteralLoader(constants.VELOCIRAPTOR_LITERAL_CONFIG).
 		WithConfigMutator("Mutator mergeFlagConfig",
 			func(config_obj *config_proto.Config) error {
 				return mergeFlagConfig(config_obj, default_config)
@@ -192,8 +197,8 @@ func main() {
 		WithCustomValidator("validator: initDebugServer", initDebugServer).
 		WithCustomValidator("validator: timezone", initTimezone).
 		WithConfigMutator("Mutator: applyMinionRole", applyMinionRole).
+		WithCustomValidator("validator: ensureProxy", proxy.ConfigureProxy).
 		WithCustomValidator("validator: applyRemapping", applyRemapping).
-		WithConfigMutator("OverrideFlag", deprecatedOverride).
 		WithLogFile(*logging_flag).
 		WithConfigMutator("Mutator maybeAddDefinitionsDirectory", maybeAddDefinitionsDirectory)
 
@@ -216,9 +221,11 @@ func main() {
 						return
 					}
 
-					pprof.StartCPUProfile(f2)
-					time.Sleep(time.Duration(*profile_duration) * time.Second)
-					pprof.StopCPUProfile()
+					err = pprof.StartCPUProfile(f2)
+					if err == nil {
+						time.Sleep(time.Duration(*profile_duration) * time.Second)
+						pprof.StopCPUProfile()
+					}
 					f2.Close()
 				}
 			}()
@@ -246,8 +253,8 @@ func makeDefaultConfigLoader() *config.Loader {
 		WithTempdir(*tempdir_flag).
 		WithFileLoader(*config_path).
 		WithEmbedded(*embedded_config_path).
-		WithEnvLoader("VELOCIRAPTOR_CONFIG").
-		WithEnvLiteralLoader("VELOCIRAPTOR_LITERAL_CONFIG").
+		WithEnvLoader(constants.VELOCIRAPTOR_CONFIG).
+		WithEnvLiteralLoader(constants.VELOCIRAPTOR_LITERAL_CONFIG).
 		WithConfigMutator("Mutator mergeFlagConfig",
 			func(config_obj *config_proto.Config) error {
 				return mergeFlagConfig(config_obj, default_config)
@@ -257,7 +264,6 @@ func makeDefaultConfigLoader() *config.Loader {
 		WithCustomValidator("validator: initDebugServer", initDebugServer).
 		WithCustomValidator("validator: timezone", initTimezone).
 		WithLogFile(*logging_flag).
-		WithConfigMutator("OverrideFlag", deprecatedOverride).
 		WithConfigMutator("Mutator applyMinionRole", applyMinionRole).
 		WithCustomValidator("validator: ensureProxy", proxy.ConfigureProxy).
 		WithConfigMutator("Mutator applyRemapping", applyRemapping).

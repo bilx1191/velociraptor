@@ -7,8 +7,8 @@ import (
 	"github.com/alitto/pond/v2"
 	"www.velocidex.com/golang/velociraptor/acls"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
+	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/services"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -31,7 +31,7 @@ func (self DeleteHuntPlugin) Call(ctx context.Context,
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("hunt_delete", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "hunt_delete", args)()
 
 		arg := &DeleteHuntArgs{}
 
@@ -73,17 +73,23 @@ func (self DeleteHuntPlugin) Call(ctx context.Context,
 			return
 		}
 
-		hunt_obj, pres := hunt_dispatcher.GetHunt(ctx, arg.HuntId)
+		hunt_obj, pres := hunt_dispatcher.GetHunt(ctx,
+			services.GetHuntOptions{Request: false},
+			arg.HuntId)
 		if !pres {
-			scope.Log("hunt_delete: %s not found", arg.HuntId)
+			scope.Log("hunt_delete: '%s' not found", arg.HuntId)
 			return
 		}
 
-		services.LogAudit(ctx,
+		err = services.LogAudit(ctx,
 			config_obj, principal, "hunt_delete",
 			ordereddict.NewDict().
 				Set("hunt_id", arg.HuntId).
 				Set("details", hunt_obj))
+		if err != nil {
+			logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+			logger.Error("<red>hunt_delete</> %v %v", principal, arg.HuntId)
+		}
 
 		if arg.ArchiveOnly {
 			err := hunt_dispatcher.MutateHunt(
@@ -110,7 +116,10 @@ func (self DeleteHuntPlugin) Call(ctx context.Context,
 			workers = int(arg.Workers)
 		}
 
-		pool := pond.NewPool(workers)
+		pool := pond.NewPool(workers,
+			pond.WithContext(ctx),
+			pond.WithQueueSize(2),
+			pond.WithoutPanicRecovery())
 
 		for flow_details := range flow_chan {
 			if flow_details == nil || flow_details.Context == nil {
@@ -166,7 +175,8 @@ func (self DeleteHuntPlugin) Info(
 		Name:     "hunt_delete",
 		Doc:      "Delete a hunt. ",
 		ArgType:  type_map.AddType(scope, &DeleteHuntArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.SERVER_ADMIN).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.SERVER_ADMIN).Build(),
+		Version:  2,
 	}
 }
 

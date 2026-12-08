@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -56,6 +57,8 @@ artifacts/Generic.Client.Info/F.C49TC44OSO62E/BasicInformation.json
 artifacts/Generic.Client.Info/F.C49TC44OSO62E/BasicInformation.json.index
 tasks/task1123.db
 ping.db`
+
+	normalizeRegEx = regexp.MustCompile(`\d\d\d\d-\d\d-\d\d\.json`)
 )
 
 type DeleteTestSuite struct {
@@ -82,7 +85,7 @@ func (self *DeleteTestSuite) SetupTest() {
 	assert.NoError(self.T(), err)
 
 	err = client_info_manager.Set(self.Ctx, &services.ClientInfo{
-		actions_proto.ClientInfo{
+		ClientInfo: &actions_proto.ClientInfo{
 			ClientId: self.client_id,
 		}})
 	assert.NoError(self.T(), err)
@@ -165,6 +168,7 @@ func (self *DeleteTestSuite) TestDeleteClient() {
 		func(path string, d fs.DirEntry, err error) error {
 			path = strings.TrimPrefix(path, self.dir)
 			path = strings.ReplaceAll(path, "\\", "/")
+			path = normalizeRegEx.ReplaceAllString(path, "XXXX-XX-XX.json")
 
 			after = append(after, path)
 			return nil

@@ -22,13 +22,23 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"runtime/pprof"
 	"sync"
+	"time"
 
 	"github.com/davecgh/go-spew/spew"
+	vfilter_utils "www.velocidex.com/golang/vfilter/utils"
 )
 
 func PrintStack() {
 	debug.PrintStack()
+}
+
+func DumpGoroutines() {
+	p := pprof.Lookup("goroutine")
+	if p != nil {
+		_ = p.WriteTo(os.Stdout, 1)
+	}
 }
 
 func Debug(arg interface{}) {
@@ -40,6 +50,7 @@ func DlvBreak() {
 		fmt.Printf("Break")
 		PrintStack()
 	}
+	vfilter_utils.DlvBreak()
 }
 
 var (
@@ -56,8 +67,8 @@ func DebugToFile(filename, format string, v ...interface{}) {
 	}
 	defer fd.Close()
 
-	fd.Seek(0, os.SEEK_END)
-	fd.Write([]byte(fmt.Sprintf(format, v...) + "\n"))
+	_, _ = fd.Seek(0, os.SEEK_END)
+	_, _ = fd.Write([]byte(fmt.Sprintf(format, v...) + "\n"))
 }
 
 type DebugStringer interface {
@@ -65,6 +76,10 @@ type DebugStringer interface {
 }
 
 func DebugString(v interface{}) string {
+	if IsNil(v) {
+		return "nil"
+	}
+
 	switch t := v.(type) {
 	case DebugStringer:
 		return t.DebugString()
@@ -78,16 +93,46 @@ func DebugString(v interface{}) string {
 func DebugCtx(ctx context.Context, name string) {
 	select {
 	case <-ctx.Done():
-		fmt.Printf(name + ": Ctx is done!\n")
+		fmt.Printf("%s: Ctx is done!\n", name)
 
 	default:
-		fmt.Printf(name + ": Ctx is still valid!\n")
+		fmt.Printf("%s: Ctx is still valid!\n", name)
 	}
 }
 
 func DebugLogWhenCtxDone(ctx context.Context, name string) {
 	go func() {
 		<-ctx.Done()
-		fmt.Printf(name + ": Ctx done!\n")
+		fmt.Printf("%s: Ctx done!\n", name)
 	}()
+}
+
+func IsCtxDone(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+// Alternatives to context.WithCancel to see when contexts are being
+// cancelled.
+func WithCancel(ctx context.Context) (context.Context, func()) {
+	res, cancel := context.WithCancel(ctx)
+	return res, func() {
+		cancel()
+	}
+}
+
+// Alternatives to context.WithTimeout to see when contexts are being
+// cancelled.
+func WithTimeout(ctx context.Context, wait time.Duration) (
+	context.Context, func()) {
+	res, cancel := context.WithTimeout(ctx, wait)
+	return res, func() {
+		DlvBreak()
+		fmt.Printf("Timeout %v\n", wait)
+		cancel()
+	}
 }

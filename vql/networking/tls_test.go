@@ -19,12 +19,19 @@ func testHTTPConnection(
 	config_obj *config_proto.ClientConfig, url string) (
 	HTTPClient, []byte, error) {
 
+	TransportCache.Reset()
+
+	url_obj, err := parseURL(url)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	ctx := context.Background()
 	scope := vql_subsystem.MakeScope()
-	client, err := GetHttpClient(ctx, config_obj, scope, &HttpPluginRequest{
-		Url:    url,
+	client, _, err := GetHttpClient(ctx, config_obj, scope, &HttpPluginRequest{
+		Url:    []string{url},
 		Method: "GET",
-	})
+	}, url_obj)
 	if err != nil {
 		return client, nil, err
 	}
@@ -54,7 +61,7 @@ func TestTLSVerification(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	// Default client config is PKI verification - we dont like this
+	// Default client config is PKI verification - we don't like this
 	// certificate.
 	config_obj := &config_proto.ClientConfig{}
 	_, _, err := testHTTPConnection(config_obj, ts.URL)
@@ -111,7 +118,7 @@ func TestTLSVerification(t *testing.T) {
 			},
 		},
 	}
-	_, data, err = testHTTPConnection(config_obj, "https://www.google.com")
+	_, _, err = testHTTPConnection(config_obj, "https://www.google.com")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "Server certificate had no known thumbprint")
 

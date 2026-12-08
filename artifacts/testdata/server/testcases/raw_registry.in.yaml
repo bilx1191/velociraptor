@@ -22,13 +22,12 @@ Queries:
     FROM scope()
 
   # This artifact uses the raw registry parser.
-  - SELECT LastModified, Binary, Name, Size, ProductName, Publisher, BinFileVersion
-    FROM Artifact.Windows.System.Amcache(
-       source="InventoryApplicationFile",
+  - SELECT *
+    FROM Artifact.Windows.Forensics.Amcache(
        amCacheGlob=srcDir+"/artifacts/testdata/files/Amcache.hve") LIMIT 5
 
   # Test the shell bags artifact
-  - SELECT ModTime, basename(path=Hive), KeyPath, Description, Path, _Parsed
+  - SELECT ModTime, basename(path=Hive), KeyPath, Slot, Description, _Parsed
     FROM Artifact.Windows.Forensics.Shellbags(SearchSpecs=[
       dict(
          HiveGlob=srcDir+"/artifacts/testdata/files/UsrClass.dat",
@@ -41,6 +40,25 @@ Queries:
 
   - SELECT * FROM Artifact.Windows.Forensics.SAM(
        SAMPath=srcDir+"/artifacts/testdata/files/SAM", source="CreateTimes")
+
+  # Test Windows.Forensics.SAM.Enriched's sources.
+  - SELECT * FROM Artifact.Windows.Forensics.SAM.Enriched(
+       SAMPath=srcDir+"/artifacts/testdata/files/SAM", source="Users")
+
+  - SELECT * FROM Artifact.Windows.Forensics.SAM.Enriched(
+       SAMPath=srcDir+"/artifacts/testdata/files/SAM", source="GroupMembers")
+
+  - SELECT * FROM Artifact.Windows.Forensics.SAM.Enriched(
+       SAMPath=srcDir+"/artifacts/testdata/files/SAM", source="Aliases")
+
+  - SELECT * FROM Artifact.Windows.Forensics.SAM.Enriched(
+       SAMPath=srcDir+"/artifacts/testdata/files/SAM", source="Groups")
+
+  - SELECT * FROM Artifact.Windows.Forensics.SAM.Enriched(
+       SAMPath=srcDir+"/artifacts/testdata/files/SAM", source="MachineSID")
+
+  - SELECT * FROM Artifact.Windows.Forensics.SAM.Enriched(
+       SAMPath=srcDir+"/artifacts/testdata/files/SAM", source="AccountPolicy")
 
   # Check raw reg can read values as files - REG_SZ.
   - SELECT utf16(string=read_file(filename=pathspec(

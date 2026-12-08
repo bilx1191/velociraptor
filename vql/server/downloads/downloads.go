@@ -5,7 +5,6 @@ package downloads
 import (
 	"context"
 	"io"
-	"io/ioutil"
 	"sync"
 	"time"
 
@@ -16,12 +15,14 @@ import (
 	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/file_store/path_specs"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/reporting"
 	"www.velocidex.com/golang/velociraptor/result_sets"
@@ -29,7 +30,6 @@ import (
 	"www.velocidex.com/golang/velociraptor/uploads"
 	"www.velocidex.com/golang/velociraptor/utils"
 	"www.velocidex.com/golang/velociraptor/utils/files"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -89,12 +89,17 @@ func (self *CreateFlowDownload) Call(ctx context.Context,
 	}
 
 	principal := vql_subsystem.GetPrincipal(scope)
-	services.LogAudit(ctx,
+	err = services.LogAudit(ctx,
 		config_obj, principal, "create_flow_download",
 		ordereddict.NewDict().
 			Set("format", format).
 			Set("client_id", arg.ClientId).
 			Set("flow_id", arg.FlowId))
+	if err != nil {
+		logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+		logger.Error("<red>create_flow_download</> %v %v %v",
+			principal, arg.ClientId, arg.FlowId)
+	}
 
 	result, err := createDownloadFile(
 		ctx, scope, config_obj, format,
@@ -105,7 +110,7 @@ func (self *CreateFlowDownload) Call(ctx context.Context,
 		return vfilter.Null{}
 	}
 
-	return result
+	return path_specs.ToAnyType(result)
 }
 
 func (self CreateFlowDownload) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
@@ -113,7 +118,8 @@ func (self CreateFlowDownload) Info(scope vfilter.Scope, type_map *vfilter.TypeM
 		Name:     "create_flow_download",
 		Doc:      "Creates a download pack for the flow.",
 		ArgType:  type_map.AddType(scope, &CreateFlowDownloadArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.PREPARE_RESULTS).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.PREPARE_RESULTS).Build(),
+		Version:  2,
 	}
 }
 
@@ -181,7 +187,8 @@ func (self CreateHuntDownload) Info(scope vfilter.Scope, type_map *vfilter.TypeM
 		Name:     "create_hunt_download",
 		Doc:      "Creates a download pack for a hunt.",
 		ArgType:  type_map.AddType(scope, &CreateHuntDownloadArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.PREPARE_RESULTS).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.PREPARE_RESULTS).Build(),
+		Version:  2,
 	}
 }
 
@@ -243,7 +250,7 @@ func createDownloadFile(
 	wg := sync.WaitGroup{}
 	wg.Add(1)
 
-	// Write the bulk of the data asyncronously.
+	// Write the bulk of the data asynchronously.
 	go func() {
 		defer wg.Done()
 
@@ -308,12 +315,12 @@ func downloadFlowToZip(
 		return err
 	}
 
-	// If we dont know anything this client, at least add an empty
+	// If we don't know anything this client, at least add an empty
 	// record so the flow is recognized by the importer.
 	client_info, err := client_info_manager.Get(ctx, client_id)
 	if err != nil {
-		client_info = &services.ClientInfo{}
-		client_info.ClientId = client_id
+		client_info = &services.ClientInfo{ClientInfo: &actions_proto.ClientInfo{}}
+		client_info.ClientId = utils.ClientIdFromSource(client_id)
 	}
 
 	err = zip_writer.WriteJSON(
@@ -330,7 +337,11 @@ func downloadFlowToZip(
 	}
 
 	flow_details, err := launcher.GetFlowDetails(
-		ctx, config_obj, services.GetFlowOptions{},
+		ctx, config_obj,
+		services.GetFlowOptions{
+			// Get the full request so we can export it.
+			Request: true,
+		},
 		client_id, flow_id)
 	if err == nil {
 		err = zip_writer.WriteJSON(
@@ -341,7 +352,7 @@ func downloadFlowToZip(
 		}
 	}
 
-	flow_requests, err := launcher.Storage().GetFlowRequests(
+	flow_requests, err := launcher.Storage().GetFlowTasks(
 		ctx, config_obj, client_id, flow_id, 0, 100)
 	if err == nil {
 		err = zip_writer.WriteJSON(
@@ -363,11 +374,9 @@ func downloadFlowToZip(
 	// Copy artifact results
 	if flow_details != nil && flow_details.Context != nil {
 		for _, name := range flow_details.Context.ArtifactsWithResults {
-			artifact_path_manager, err := artifacts.NewArtifactPathManager(ctx,
-				config_obj, client_id, flow_id, name)
-			if err != nil {
-				continue
-			}
+			// Here we only export client artifacts
+			artifact_path_manager := artifacts.NewArtifactPathManagerWithMode(
+				config_obj, client_id, flow_id, name, artifact_modes.MODE_CLIENT)
 
 			err = copyResultSetIntoContainer(ctx, config_obj, zip_writer, format,
 				artifact_path_manager.Path(), prefix.AddChild("results", name))
@@ -401,8 +410,12 @@ func copyUploadFiles(
 	reader, err := result_sets.NewResultSetReader(file_store_factory,
 		flow_path_manager.UploadMetadata())
 	if err != nil {
+		if utils.IsNotFound(err) {
+			return nil
+		}
 		return err
 	}
+	defer reader.Close()
 
 	output_chan := make(chan vfilter.Row)
 
@@ -425,7 +438,7 @@ func copyUploadFiles(
 			// Ensure we store index files into the correct place.
 			file_type, _ := row.GetString("Type")
 			if file_type == "idx" {
-				// If we expand the files we dont need any indexes
+				// If we expand the files we don't need any indexes
 				if expand_sparse {
 					continue
 				}
@@ -434,7 +447,7 @@ func copyUploadFiles(
 			var src api.FSPathSpec
 
 			// We need to figure out where to store the file inside
-			// the zip container. This depends on the the file's
+			// the zip container. This depends on the file's
 			// original path on the endpoint. Since the client's
 			// original path may have characters that need escaping we
 			// need to build a `dest` pathspec that will be expanded
@@ -622,7 +635,7 @@ func maybeExpandSparseFile(
 	}
 	defer idx_fd.Close()
 
-	serialized, err := ioutil.ReadAll(idx_fd)
+	serialized, err := utils.ReadAllWithLimit(idx_fd, constants.MAX_MEMORY)
 	if err != nil {
 		return reader
 	}
@@ -668,6 +681,9 @@ func copyResultSetIntoContainer(
 	file_store_factory := file_store.GetFileStore(config_obj)
 	reader, err := result_sets.NewResultSetReader(file_store_factory, src)
 	if err != nil {
+		if utils.IsNotFound(err) {
+			return nil
+		}
 		return err
 	}
 	defer reader.Close()
@@ -682,9 +698,7 @@ func copyResultSetIntoContainer(
 		return
 	}
 
-	json.ConvertJSONL(buf_chan, json_writer, csv_writer, nil)
-
-	return nil
+	return json.ConvertJSONL(buf_chan, json_writer, csv_writer, nil)
 }
 
 func getWriters(
@@ -764,7 +778,12 @@ func createHuntDownloadFile(
 		return nil, err
 	}
 
-	hunt_details, pres := hunt_dispatcher.GetHunt(ctx, hunt_id)
+	hunt_details, pres := hunt_dispatcher.GetHunt(ctx,
+		services.GetHuntOptions{
+			// Need to get the request so we can store the full hunt
+			// object in the download file.
+			Request: true,
+		}, hunt_id)
 	if !pres {
 		fd.Close()
 		return nil, errors.New("Hunt not found")
@@ -785,7 +804,7 @@ func createHuntDownloadFile(
 	wg := sync.WaitGroup{}
 	wg.Add(1)
 
-	// Write the bulk of the data asyncronously.
+	// Write the bulk of the data asynchronously.
 	go func() {
 		defer wg.Done()
 
@@ -817,7 +836,8 @@ func createHuntDownloadFile(
 		defer zip_writer.Close()
 
 		err = zip_writer.WriteJSON(
-			paths.ZipPathFromFSPathSpec(path_specs.NewUnsafeFilestorePath().AddChild("hunt_info")),
+			paths.ZipPathFromFSPathSpec(
+				path_specs.NewUnsafeFilestorePath().AddChild("hunt_info")),
 			hunt_details)
 		if err != nil {
 			return
@@ -906,7 +926,8 @@ func generateCombinedResults(
 		path_manager := path_specs.NewUnsafeFilestorePath(
 			"results", "All "+artifact_source)
 
-		json_writer, csv_writer := getWriters(path_manager, format, zip_writer)
+		json_writer, csv_writer := getWriters(
+			path_manager, format, zip_writer)
 		defer maybeClose(json_writer)
 		defer maybeClose(csv_writer)
 
@@ -928,7 +949,7 @@ func generateCombinedResults(
 
 			path_manager := artifacts.NewArtifactPathManagerWithMode(
 				config_obj, client_id, flow_id, artifact_source,
-				paths.MODE_CLIENT)
+				artifact_modes.MODE_CLIENT)
 
 			reader, err := result_sets.NewResultSetReader(
 				file_store_factory, path_manager.Path())
@@ -949,13 +970,16 @@ func generateCombinedResults(
 				fqdn = api_client.OsInfo.Fqdn
 			}
 
-			json.ConvertJSONL(buf_chan, json_writer, csv_writer,
+			err = json.ConvertJSONL(buf_chan, json_writer, csv_writer,
 				ordereddict.NewDict().
 					Set("FlowId", flow_id).
 					Set("ClientId", client_id).
 					Set("Fqdn", fqdn))
 
 			reader.Close()
+			if err != nil {
+				return err
+			}
 		}
 	}
 

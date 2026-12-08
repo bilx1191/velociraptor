@@ -6,15 +6,18 @@ import (
 	"sort"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Velocidex/ordereddict"
 	"github.com/stretchr/testify/suite"
+	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/test_utils"
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
 	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/result_sets"
 	"www.velocidex.com/golang/velociraptor/services"
@@ -25,6 +28,10 @@ import (
 	"www.velocidex.com/golang/vfilter"
 
 	_ "www.velocidex.com/golang/velociraptor/result_sets/simple"
+)
+
+const (
+	FORCE_REFRESH = true
 )
 
 var (
@@ -61,10 +68,9 @@ func (self *TestSuite) TestArtifactSource() {
 
 	file_store_factory := file_store.GetFileStore(self.ConfigObj)
 
-	path_manager, err := artifacts.NewArtifactPathManager(self.Ctx,
+	path_manager := artifacts.NewArtifactPathManagerWithMode(
 		self.ConfigObj, self.client_id, self.flow_id,
-		"Test.Artifact")
-	assert.NoError(self.T(), err)
+		"Test.Artifact", artifact_modes.MODE_CLIENT)
 
 	// Append logs to messages from previous packets.
 	rs_writer, err := result_sets.NewResultSetWriter(
@@ -77,7 +83,9 @@ func (self *TestSuite) TestArtifactSource() {
 	}
 	rs_writer.Close()
 
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
+	defer cancel()
+
 	builder := services.ScopeBuilder{
 		Config:     self.ConfigObj,
 		ACLManager: acl_managers.NullACLManager{},
@@ -89,14 +97,17 @@ func (self *TestSuite) TestArtifactSource() {
 	scope := manager.BuildScope(builder)
 	defer scope.Close()
 
+	arg := &ParallelPluginArgs{
+		Artifact:  "Test.Artifact",
+		FlowId:    self.flow_id,
+		ClientId:  self.client_id,
+		BatchSize: 10,
+	}
+	err = arg.DetermineMode(ctx, self.ConfigObj, scope, nil)
+	assert.NoError(self.T(), err)
+
 	row_chan, err := breakIntoScopes(
-		ctx, self.ConfigObj, scope,
-		&ParallelPluginArgs{
-			Artifact:  "Test.Artifact",
-			FlowId:    self.flow_id,
-			ClientId:  self.client_id,
-			BatchSize: 10,
-		})
+		ctx, self.ConfigObj, scope, arg)
 	assert.NoError(self.T(), err)
 
 	for args := range row_chan {
@@ -138,14 +149,18 @@ func (self *TestSuite) TestHuntsSource() {
 		ArtifactIsBuiltIn: true})
 
 	assert.NoError(self.T(), err)
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
+	defer cancel()
 
 	hunt_dispatcher, err := services.GetHuntDispatcher(self.ConfigObj)
 	assert.NoError(self.T(), err)
 
+	acl_manager := acl_managers.NullACLManager{}
+
 	new_hunt, err := hunt_dispatcher.CreateHunt(ctx,
-		self.ConfigObj, acl_managers.NullACLManager{},
+		self.ConfigObj, acl_manager,
 		&api_proto.Hunt{
+			Creator: "admin",
 			StartRequest: &flows_proto.ArtifactCollectorArgs{
 				Artifacts: []string{"Test.Artifact"},
 			},
@@ -161,14 +176,24 @@ func (self *TestSuite) TestHuntsSource() {
 	hunt_rs_writer, err := result_sets.NewResultSetWriter(
 		file_store_factory, hunt_path_manager, nil,
 		utils.SyncCompleter, true /* truncate */)
+	assert.NoError(self.T(), err)
 
 	gen := &ConstantIdGenerator{}
 	defer utils.SetIdGenerator(gen)()
+
+	client_info_manager, err := services.GetClientInfoManager(self.ConfigObj)
+	assert.NoError(self.T(), err)
 
 	for client_number := 0; client_number < 10; client_number++ {
 		gen.SetId(fmt.Sprintf("%s_%v", self.flow_id, client_number))
 
 		client_id := fmt.Sprintf("%s_%v", self.client_id, client_number)
+		err = client_info_manager.Set(self.Ctx, &services.ClientInfo{
+			&actions_proto.ClientInfo{
+				ClientId: client_id,
+			}})
+		assert.NoError(self.T(), err)
+
 		flow_id, err := launcher.ScheduleArtifactCollection(self.Ctx,
 			self.ConfigObj, acl_managers.NullACLManager{},
 			repository, &flows_proto.ArtifactCollectorArgs{
@@ -185,9 +210,9 @@ func (self *TestSuite) TestHuntsSource() {
 			Set("_ts", 0).
 			Set("Timestamp", 0))
 
-		path_manager, err := artifacts.NewArtifactPathManager(self.Ctx,
-			self.ConfigObj, client_id, flow_id, "Test.Artifact")
-		assert.NoError(self.T(), err)
+		path_manager := artifacts.NewArtifactPathManagerWithMode(
+			self.ConfigObj, client_id, flow_id, "Test.Artifact",
+			artifact_modes.MODE_CLIENT)
 
 		// Append logs to messages from previous packets.
 		rs_writer, err := result_sets.NewResultSetWriter(
@@ -203,7 +228,7 @@ func (self *TestSuite) TestHuntsSource() {
 	}
 
 	hunt_rs_writer.Close()
-	hunt_dispatcher.Refresh(self.Ctx, self.ConfigObj)
+	hunt_dispatcher.Refresh(self.Ctx, self.ConfigObj, FORCE_REFRESH)
 
 	builder := services.ScopeBuilder{
 		Config:     self.ConfigObj,
@@ -214,13 +239,15 @@ func (self *TestSuite) TestHuntsSource() {
 	scope := manager.BuildScope(builder)
 	defer scope.Close()
 
-	row_chan, err := breakIntoScopes(
-		ctx, self.ConfigObj, scope,
-		&ParallelPluginArgs{
-			Artifact:  "Test.Artifact",
-			HuntId:    hunt_id,
-			BatchSize: 10,
-		})
+	arg := &ParallelPluginArgs{
+		Artifact:  "Test.Artifact",
+		HuntId:    hunt_id,
+		BatchSize: 10,
+	}
+	err = arg.DetermineMode(ctx, self.ConfigObj, scope, nil)
+	assert.NoError(self.T(), err)
+
+	row_chan, err := breakIntoScopes(ctx, self.ConfigObj, scope, arg)
 	assert.NoError(self.T(), err)
 
 	sections := []string{}

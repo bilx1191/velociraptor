@@ -14,6 +14,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/datastore"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
+	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/paths"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/timelines"
@@ -28,9 +29,10 @@ type NotebookStoreImpl struct {
 	mu               sync.Mutex
 	global_notebooks map[string]*api_proto.NotebookMetadata
 
-	// Keep the last time for a notebook deletion to ensure we update
-	// the version when a notebook is deleted.
-	last_deleted int64
+	// The latest known version of all notebooks.
+	last_version int64
+
+	last_shared_results map[string]int64
 
 	SuperTimelineStorer timelines.ISuperTimelineStorer
 }
@@ -39,7 +41,10 @@ func MakeNotebookStore(
 	config_obj *config_proto.Config,
 	SuperTimelineStorer timelines.ISuperTimelineStorer) *NotebookStoreImpl {
 	return &NotebookStoreImpl{
-		config_obj:          config_obj,
+		config_obj: config_obj,
+		// Pick something relatively unique but not too large as a starting point.
+		last_version:        utils.GetTime().Now().Unix() * 1000,
+		last_shared_results: make(map[string]int64),
 		SuperTimelineStorer: SuperTimelineStorer,
 	}
 }
@@ -64,11 +69,16 @@ func NewNotebookStore(
 			case <-ctx.Done():
 				return
 			case <-utils.GetTime().After(utils.Jitter(time.Minute)):
-				result.syncAllNotebooks()
+				err := result.syncAllNotebooks()
+				if err != nil {
+					logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+					logger.Error("<red>syncAllNotebooks</> %v", err)
+				}
 			}
 		}
 	}()
 
+	// Make the first sync now so we populate the store.
 	return result, result.syncAllNotebooks()
 }
 
@@ -76,14 +86,19 @@ func (self *NotebookStoreImpl) Version() (res int64) {
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	res = self.last_deleted
+	return self.last_version
+}
 
-	for _, v := range self.global_notebooks {
-		if v.ModifiedTime > res {
-			res = v.ModifiedTime
-		}
-	}
-	return res
+func (self *NotebookStoreImpl) GetNextVersion() int64 {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	return self._GetNextVersion()
+}
+
+func (self *NotebookStoreImpl) _GetNextVersion() int64 {
+	self.last_version++
+	return self.last_version
 }
 
 func (self *NotebookStoreImpl) SetNotebook(in *api_proto.NotebookMetadata) error {
@@ -94,6 +109,9 @@ func (self *NotebookStoreImpl) SetNotebook(in *api_proto.NotebookMetadata) error
 }
 
 func (self *NotebookStoreImpl) _SetNotebook(in *api_proto.NotebookMetadata) error {
+	// Ensure the notebook reflects the last time it was set.
+	in.ModifiedTime = utils.GetTime().Now().Unix()
+
 	if utils.IsGlobalNotebooks(in.NotebookId) {
 		self.global_notebooks[in.NotebookId] = in
 	}
@@ -105,8 +123,6 @@ func (self *NotebookStoreImpl) _SetNotebook(in *api_proto.NotebookMetadata) erro
 
 	notebook_path_manager := paths.NewNotebookPathManager(in.NotebookId)
 
-	// Ensure the notebook reflects the last time it was set.
-	in.ModifiedTime = utils.GetTime().Now().Unix()
 	return db.SetSubject(self.config_obj, notebook_path_manager.Path(), in)
 }
 
@@ -114,10 +130,27 @@ func (self *NotebookStoreImpl) GetNotebook(notebook_id string) (*api_proto.Noteb
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	return self._GetNotebook(notebook_id)
+	res, err := self._GetNotebook(notebook_id)
+	if err != nil {
+		return nil, err
+	}
+
+	// This could be a legacy notebook we need to update.
+	if res.Version == 0 {
+		res.Version = self._GetNextVersion()
+		_ = self._SetNotebook(res)
+	}
+	return res, nil
 }
 
 func (self *NotebookStoreImpl) _GetNotebook(notebook_id string) (*api_proto.NotebookMetadata, error) {
+	// Try to get it from cache if possible.
+	res, pres := self.global_notebooks[notebook_id]
+	if pres {
+		// Return a copy of the notebook so it can not be modified.
+		return proto.Clone(res).(*api_proto.NotebookMetadata), nil
+	}
+
 	db, err := datastore.GetDB(self.config_obj)
 	if err != nil {
 		return nil, err
@@ -140,10 +173,15 @@ func (self *NotebookStoreImpl) _GetNotebook(notebook_id string) (*api_proto.Note
 	}
 
 	notebook.CellMetadata = nil
-	for _, k := range cell_metadata.Keys() {
-		v, _ := cell_metadata.Get(k)
+	for _, v := range cell_metadata.Values() {
 		notebook.CellMetadata = append(notebook.CellMetadata,
 			v.(*api_proto.NotebookCell))
+	}
+
+	// This might be a legacy notebook without a version, make sure to
+	// touch it.
+	if notebook.Version == 0 {
+		//notebook.Version = self.GetNextVersion()
 	}
 
 	return notebook, err
@@ -155,6 +193,11 @@ func (self *NotebookStoreImpl) SetNotebookCell(
 
 	self.mu.Lock()
 	defer self.mu.Unlock()
+
+	in.NotebookId = notebook_id
+
+	// Tag the cell with a version
+	in.Version = self._GetNextVersion()
 
 	db, err := datastore.GetDB(self.config_obj)
 	if err != nil {
@@ -174,7 +217,7 @@ func (self *NotebookStoreImpl) SetNotebookCell(
 		return err
 	}
 
-	now := utils.GetTime().Now().UnixNano()
+	now := utils.GetTime().Now().Unix()
 
 	// Update the cell's timestamp so the gui will refresh it.
 	new_cell_md := []*api_proto.NotebookCell{}
@@ -196,6 +239,8 @@ func (self *NotebookStoreImpl) SetNotebookCell(
 	}
 
 	notebook.CellMetadata = new_cell_md
+	notebook.Version = self._GetNextVersion()
+
 	return self._SetNotebook(notebook)
 }
 
@@ -237,16 +282,17 @@ func (self *NotebookStoreImpl) RemoveNotebookCell(
 	}
 
 	// Remove the empty directories
-	err = datastore.Walk(config_obj, db, notebook_path_manager.DSDirectory(),
+	_ = datastore.Walk(config_obj, db, notebook_path_manager.DSDirectory(),
 		datastore.WalkWithDirectories,
 		func(filename api.DSPathSpec) error {
-			db.DeleteSubject(config_obj, filename)
+			// Ignore errors so we can try to delete as much as possible
+			_ = db.DeleteSubject(config_obj, filename)
 			return nil
 		})
 
 	// Delete the filestore files.
 	file_store_factory := file_store.GetFileStore(config_obj)
-	err = api.Walk(file_store_factory, notebook_path_manager.Directory(),
+	_ = api.Walk(file_store_factory, notebook_path_manager.Directory(),
 		func(filename api.FSPathSpec, info os.FileInfo) error {
 			if output_chan != nil {
 				select {
@@ -271,7 +317,7 @@ func (self *NotebookStoreImpl) RemoveNotebookCell(
 		return err
 	}
 
-	now := utils.GetTime().Now().UnixNano()
+	now := utils.GetTime().Now().Unix()
 
 	// Update the cell's timestamp so the gui will refresh it.
 	new_cell_md := []*api_proto.NotebookCell{}
@@ -290,6 +336,8 @@ func (self *NotebookStoreImpl) RemoveNotebookCell(
 	}
 
 	notebook.CellMetadata = new_cell_md
+	notebook.Version = self._GetNextVersion()
+
 	return self._SetNotebook(notebook)
 }
 
@@ -322,6 +370,10 @@ func (self *NotebookStoreImpl) GetNotebookCell(
 	notebook_cell := &api_proto.NotebookCell{}
 	err = db.GetSubject(self.config_obj, notebook_path_manager.Path(),
 		notebook_cell)
+
+	// Ensure the cell carries its owner ID.
+	notebook_cell.NotebookId = notebook_id
+
 	return notebook_cell, err
 }
 
@@ -406,6 +458,12 @@ func (self *NotebookStoreImpl) syncAllNotebooks() error {
 			continue
 		}
 		self.global_notebooks[notebook.NotebookId] = notebook
+
+		// Update the global version to at least the latest version of
+		// the notebooks..
+		if notebook.Version > self.last_version {
+			self.last_version = notebook.Version
+		}
 	}
 
 	return nil

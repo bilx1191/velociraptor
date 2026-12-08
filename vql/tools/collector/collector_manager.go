@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/Velocidex/ordereddict"
-	"gopkg.in/yaml.v2"
 	"www.velocidex.com/golang/velociraptor/actions"
 	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
@@ -21,7 +20,6 @@ import (
 	crypto_proto "www.velocidex.com/golang/velociraptor/crypto/proto"
 	"www.velocidex.com/golang/velociraptor/executor/throttler"
 	"www.velocidex.com/golang/velociraptor/file_store/path_specs"
-	"www.velocidex.com/golang/velociraptor/flows"
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/logging"
@@ -29,7 +27,6 @@ import (
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/services/launcher"
 	"www.velocidex.com/golang/velociraptor/utils"
-	"www.velocidex.com/golang/velociraptor/vql/acl_managers"
 	"www.velocidex.com/golang/velociraptor/vql/remapping"
 	vql_utils "www.velocidex.com/golang/velociraptor/vql/utils"
 	"www.velocidex.com/golang/vfilter"
@@ -51,10 +48,10 @@ type collectionManager struct {
 	log_file         *reporting.ContainerResultSetWriter
 
 	start_time         time.Time
-	collection_context *flows.CollectionContext
+	collection_context *flows_proto.ArtifactCollectorContext
 	logger             *logWriter
 
-	// The VQL requests we actuall collected. We store those in the
+	// The VQL requests we actually collected. We store those in the
 	// container for provenance.
 	requests api_proto.ApiFlowRequestDetails
 
@@ -135,7 +132,7 @@ func parseSingleArtifact(
 
 	case string:
 		result := &artifacts_proto.Artifact{}
-		err := yaml.UnmarshalStrict([]byte(t), result)
+		err := utils.YamlUnmarshalStrict([]byte(t), result)
 		return result, err
 
 	case vfilter.LazyExpr:
@@ -195,7 +192,10 @@ func (self *collectionManager) AddThrottler(
 	}
 
 	self.scope.SetThrottler(self.throttler)
-	self.scope.AddDestructor(closer)
+	err := self.scope.AddDestructor(closer)
+	if err != nil {
+		self.scope.Log("collect: %v", err)
+	}
 }
 
 func (self *collectionManager) SetMetadata(metadata vfilter.StoredQuery) {
@@ -230,10 +230,13 @@ func (self *collectionManager) storeHostInfo() error {
 	version := config.GetVersion()
 	for row := range info.Call(self.ctx, self.scope, ordereddict.NewDict()) {
 		info_dict := vfilter.RowToDict(self.ctx, self.scope, row)
-		fd.Write(json.MustMarshalIndent(info_dict.
+		_, err := fd.Write(json.MustMarshalIndent(info_dict.
 			Set("Name", version.Name).
 			Set("BuildTime", version.BuildTime).
 			Set("build_url", version.CiBuildUrl)))
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -244,7 +247,11 @@ func (self *collectionManager) storeCollectionMetadata() error {
 		return err
 	}
 
-	fd.Write(json.MustMarshalIndent(self.requests))
+	_, err = fd.Write(json.MustMarshalIndent(&self.requests))
+	if err != nil {
+		return err
+	}
+
 	fd.Close()
 
 	if len(self.custom_artifacts) > 0 {
@@ -253,7 +260,10 @@ func (self *collectionManager) storeCollectionMetadata() error {
 			return err
 		}
 
-		fd.Write(json.MustMarshalIndent(self.custom_artifacts))
+		_, err = fd.Write(json.MustMarshalIndent(self.custom_artifacts))
+		if err != nil {
+			return err
+		}
 		fd.Close()
 	}
 
@@ -359,9 +369,9 @@ func (self *collectionManager) Collect(request *flows_proto.ArtifactCollectorArg
 	// When run within an ACL context, copy the ACL manager to the
 	// subscope - otherwise the user can bypass the ACL manager and
 	// get more permissions.
-	acl_manager, ok := artifacts.GetACLManager(scope)
-	if !ok {
-		acl_manager = acl_managers.NullACLManager{}
+	acl_manager, err := artifacts.GetACLManager(scope)
+	if err != nil {
+		return err
 	}
 
 	launcher, err := services.GetLauncher(self.config_obj)
@@ -435,6 +445,21 @@ func (self *collectionManager) Collect(request *flows_proto.ArtifactCollectorArg
 				self.collection_context.TotalCollectedRows += uint64(status.ResultRows)
 			}()
 
+			ok, err := actions.CheckPreconditions(
+				self.ctx, subscope, vql_request)
+			if err != nil {
+				status.Status = crypto_proto.VeloStatus_GENERIC_ERROR
+				status.ErrorMessage = fmt.Sprintf(
+					"While evaluating preconditions: %v", err)
+				subscope.Log("%s", status.ErrorMessage)
+				return
+			}
+
+			if !ok {
+				subscope.Log("Skipping query due to preconditions")
+				return
+			}
+
 			// Run each query and store the results in the container
 			for _, query := range vql_request.Query {
 				err := self.collectQuery(subscope, query, status)
@@ -459,7 +484,7 @@ func (self *collectionManager) SetTimeout(ns float64) {
 
 		case <-time.After(time.Duration(ns) * time.Nanosecond):
 			self.scope.Log("collect: <red>Timeout Error:</> Collection timed out after %v",
-				time.Now().Sub(start))
+				time.Since(start))
 			// Cancel the main context.
 			self.cancel()
 		}
@@ -483,7 +508,7 @@ func newCollectionManager(
 		ctx:                subctx,
 		cancel:             cancel,
 		config_obj:         config_obj,
-		collection_context: flows.NewCollectionContext(ctx, config_obj),
+		collection_context: &flows_proto.ArtifactCollectorContext{},
 		concurrency:        utils.NewConcurrencyControl(concurrency, time.Hour),
 		output_chan:        output_chan,
 		scope:              scope,
@@ -534,7 +559,7 @@ func (self *collectionManager) Close() error {
 		self.collection_context.StartTime = uint64(self.start_time.UnixNano())
 		self.collection_context.CreateTime = uint64(self.start_time.UnixNano())
 
-		launcher.UpdateFlowStats(&self.collection_context.ArtifactCollectorContext)
+		launcher.UpdateFlowStats(self.collection_context)
 
 		// Merge in the container stats
 		container_stats := self.container.Stats()
@@ -542,7 +567,11 @@ func (self *collectionManager) Close() error {
 		self.collection_context.TotalUploadedBytes = container_stats.TotalUploadedBytes
 		self.collection_context.TotalExpectedUploadedBytes = container_stats.TotalUploadedBytes
 
-		fd.Write([]byte(json.MustMarshalIndent(self.collection_context)))
+		_, err := fd.Write([]byte(json.MustMarshalIndent(self.collection_context)))
+		if err != nil {
+			fd.Close()
+			return err
+		}
 		fd.Close()
 	}
 
@@ -603,6 +632,6 @@ func (self *logWriter) Write(b []byte) (int, error) {
 	level, msg := logging.SplitIntoLevelAndLog(b)
 	now := int(Clock.Now().Unix())
 	return self.log_file.WriteJSONL([]byte(json.Format(
-		"{\"_ts\":%d,\"client_time\":%d,\"level\":%q,\"message\":%q}\n",
+		`{"_ts":%d,"client_time":%d,"level":%q,"message":%q}`,
 		now, now, level, msg)))
 }

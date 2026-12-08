@@ -24,7 +24,7 @@ func (self AtExitFunction) Call(
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("atexit", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "atexit", args)()
 
 	arg := &AtExitFunctionArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -47,7 +47,7 @@ func (self AtExitFunction) Call(
 			subscope.AppendVars(arg.Env)
 		}
 
-		vql_subsystem.GetRootScope(scope).AddDestructor(func() {
+		err := vql_subsystem.GetRootScope(scope).AddDestructor(func() {
 			scope.Log("Running AtExit query %v", vfilter.FormatToString(scope, t))
 
 			// We need to create a new context to run the
@@ -58,9 +58,12 @@ func (self AtExitFunction) Call(
 				time.Duration(timeout)*time.Second)
 			defer cancel()
 
-			for _ = range t.Eval(ctx, subscope) {
+			for range t.Eval(ctx, subscope) {
 			}
 		})
+		if err != nil {
+			scope.Log("atexit: %v", err)
+		}
 	default:
 		scope.Log("atexit: Query type %T not supported.", arg.Query)
 	}
@@ -70,10 +73,11 @@ func (self AtExitFunction) Call(
 
 func (self AtExitFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "atexit",
-		Doc:     "Install a query to run when the query is unwound.",
-		ArgType: type_map.AddType(scope, &AtExitFunctionArgs{}),
-		Version: 1,
+		Name:     "atexit",
+		Doc:      "Install a query to run when the query is unwound.",
+		ArgType:  type_map.AddType(scope, &AtExitFunctionArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		Version:  1,
 	}
 }
 

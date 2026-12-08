@@ -4,9 +4,9 @@
   interrogation collection on an endpoint when it first appears.
 
   Velociraptor is a zero registration system - this means when a
-  client appears, it provisions its own private key and registeres its
+  client appears, it provisions its own private key and registers its
   public key with the server. This enables secure communication with
-  the endpoint but we still dont know anything about it!
+  the endpoint but we still don't know anything about it!
 
   The EnrollmentService watches for new clients and schedules the
   Generic.Client.Info artifact on the endpoint. Note that this
@@ -32,6 +32,7 @@ import (
 
 	"github.com/Velocidex/ordereddict"
 	"golang.org/x/time/rate"
+	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	crypto_proto "www.velocidex.com/golang/velociraptor/crypto/proto"
 	"www.velocidex.com/golang/velociraptor/datastore"
@@ -39,6 +40,7 @@ import (
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
 	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/result_sets"
 	"www.velocidex.com/golang/velociraptor/services"
@@ -95,7 +97,7 @@ func (self *EnrollmentService) Start(
 	}
 
 	return journal.WatchQueueWithCB(ctx, config_obj, wg,
-		"Server.Internal.Enrollment", "InterrogationService",
+		artifacts.ENROLLMENT_QUEUE, "InterrogationService",
 		self.ProcessEnrollment)
 }
 
@@ -118,17 +120,23 @@ func (self *EnrollmentService) ProcessEnrollment(
 		return err
 	}
 
-	client_info, err := client_info_manager.Get(ctx, client_id)
+	last_interrogate, err := services.GetClientInfoItemString(ctx, config_obj, client_id,
+		func(client_info *actions_proto.ClientInfo) (string, error) {
+			return client_info.LastInterrogateFlowId, nil
+		})
 
 	// If we have a valid client record we do not need to
-	// interrogate. Interrogation happens automatically only once
-	// - the first time a client appears.
-	if err == nil && client_info.LastInterrogateFlowId != "" {
+	// interrogate. Interrogation happens automatically only once -
+	// the first time a client appears.
+	if err == nil && last_interrogate != "" {
 		return nil
 	}
 
 	// Wait for rate token
-	self.limiter.Wait(ctx)
+	err = self.limiter.Wait(ctx)
+	if err != nil {
+		return err
+	}
 
 	self.mu.Lock()
 	defer self.mu.Unlock()
@@ -144,9 +152,21 @@ func (self *EnrollmentService) ProcessEnrollment(
 	}
 
 	// Try again in case things changed while we waited for the limiter.
-	client_info, err = client_info_manager.Get(ctx, client_id)
-	if err == nil && client_info.LastInterrogateFlowId != "" {
+	last_interrogate, err = services.GetClientInfoItemString(ctx, config_obj, client_id,
+		func(client_info *actions_proto.ClientInfo) (string, error) {
+			return client_info.LastInterrogateFlowId, nil
+		})
+	if err == nil && last_interrogate != "" {
 		return nil
+	}
+
+	// Create a placeholder client record for interrogation.
+	err = client_info_manager.Set(ctx, &services.ClientInfo{
+		ClientInfo: &actions_proto.ClientInfo{
+			ClientId: client_id,
+		}})
+	if err != nil {
+		return err
 	}
 
 	manager, err := services.GetRepositoryManager(config_obj)
@@ -163,7 +183,8 @@ func (self *EnrollmentService) ProcessEnrollment(
 
 	// Allow the user to override the basic interrogation
 	// functionality.  Check for any customized versions
-	definition, pres := repository.Get(ctx, config_obj, "Custom.Generic.Client.Info")
+	definition, pres := repository.Get(ctx, config_obj,
+		"Custom.Generic.Client.Info")
 	if pres {
 		interrogation_artifact = definition.Name
 	}
@@ -185,8 +206,12 @@ func (self *EnrollmentService) ProcessEnrollment(
 			// Notify the client
 			notifier, err := services.GetNotifier(config_obj)
 			if err == nil {
-				notifier.NotifyListener(ctx,
+				err := notifier.NotifyListener(ctx,
 					config_obj, client_id, "Interrogate")
+				if err != nil {
+					logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+					logger.Error("NotifyListener: %v", err)
+				}
 			}
 		})
 	if err != nil {
@@ -206,7 +231,7 @@ func (self *EnrollmentService) ProcessEnrollment(
 	err = client_info_manager.Modify(ctx, client_id,
 		func(client_info *services.ClientInfo) (*services.ClientInfo, error) {
 			if client_info == nil {
-				client_info = &services.ClientInfo{}
+				client_info = &services.ClientInfo{ClientInfo: &actions_proto.ClientInfo{}}
 			}
 
 			client_info.ClientId = client_id
@@ -259,7 +284,7 @@ func modifyRecord(ctx context.Context,
 
 	// Client Id is not known make new record
 	if client_info == nil {
-		client_info = &services.ClientInfo{}
+		client_info = &services.ClientInfo{ClientInfo: &actions_proto.ClientInfo{}}
 	}
 
 	client_info.ClientId = client_id
@@ -363,11 +388,8 @@ func (self *EnrollmentService) ProcessInterrogateResults(
 	defer cancel()
 
 	file_store_factory := file_store.GetFileStore(config_obj)
-	path_manager, err := artifacts.NewArtifactPathManager(ctx, config_obj,
-		client_id, flow_id, artifact)
-	if err != nil {
-		return err
-	}
+	path_manager := artifacts.NewArtifactPathManagerWithMode(config_obj,
+		client_id, flow_id, artifact, artifact_modes.MODE_CLIENT)
 
 	rs_reader, err := result_sets.NewResultSetReader(
 		file_store_factory, path_manager.Path())
@@ -377,6 +399,13 @@ func (self *EnrollmentService) ProcessInterrogateResults(
 	defer rs_reader.Close()
 
 	client_info_manager, err := services.GetClientInfoManager(config_obj)
+	if err != nil {
+		return err
+	}
+
+	// Make sure this is a real client.
+	err = client_info_manager.ValidateClientId(
+		client_id, !services.SERVER_OK)
 	if err != nil {
 		return err
 	}
@@ -414,7 +443,8 @@ func (self *EnrollmentService) ProcessInterrogateResults(
 	journal.PushRowsToArtifactAsync(ctx, config_obj,
 		ordereddict.NewDict().
 			Set("ClientId", client_id),
-		"Server.Internal.Interrogation")
+		artifacts.INTERROGATION_QUEUE.
+			WithSuperUser().WithFrom("EnrollmentService"))
 
 	return nil
 }
@@ -426,7 +456,8 @@ func NewInterrogationService(
 
 	limit_rate := int64(100)
 	if config_obj.Frontend != nil &&
-		config_obj.Frontend.Resources.EnrollmentsPerSecond > 0 {
+		config_obj.Frontend.Resources != nil &&
+		config_obj.Frontend.Resources.EnrollmentsPerSecond != 0 {
 		limit_rate = config_obj.Frontend.Resources.EnrollmentsPerSecond
 	}
 

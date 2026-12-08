@@ -19,14 +19,20 @@ package responder
 
 import (
 	"context"
+	"regexp"
 	"runtime/debug"
 	"sync"
 
 	"google.golang.org/protobuf/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	constants "www.velocidex.com/golang/velociraptor/constants"
 	crypto_proto "www.velocidex.com/golang/velociraptor/crypto/proto"
 	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/utils"
+)
+
+var (
+	defaultLogErrorRegex = regexp.MustCompile(constants.VQL_ERROR_REGEX)
 )
 
 // The Responder tracks a single query with the flow.
@@ -40,18 +46,19 @@ type FlowResponder struct {
 	wg         *sync.WaitGroup
 	config_obj *config_proto.Config
 
-	mu     sync.Mutex
-	logger *logging.LogContext
+	mu sync.Mutex
 
 	// The status contains information about the execution of the
 	// query.
-	status crypto_proto.VeloStatus
+	status *crypto_proto.VeloStatus
 
 	// Our parent context that is shared between all queries from the
 	// same collection.
 	flow_context *FlowContext
 
 	completed bool
+
+	logErrorRegex *regexp.Regexp
 }
 
 // A Responder manages responses for a single query. A collection (or
@@ -62,6 +69,7 @@ func newFlowResponder(
 	config_obj *config_proto.Config,
 	wg *sync.WaitGroup,
 	output chan *crypto_proto.VeloMessage,
+	req *crypto_proto.FlowRequest,
 	owner *FlowContext) *FlowResponder {
 
 	sub_ctx, cancel := context.WithCancel(ctx)
@@ -72,12 +80,28 @@ func newFlowResponder(
 		config_obj:   config_obj,
 		flow_context: owner,
 		output:       output,
-		status: crypto_proto.VeloStatus{
+		status: &crypto_proto.VeloStatus{
 			Status:      crypto_proto.VeloStatus_PROGRESS,
 			FirstActive: uint64(utils.GetTime().Now().UnixNano() / 1000),
 		},
+		logErrorRegex: defaultLogErrorRegex,
 	}
+
+	if req.LogErrorRegex != "" {
+		re, err := regexp.Compile(req.LogErrorRegex)
+		if err == nil {
+			result.logErrorRegex = re
+		}
+	}
+
 	return result
+}
+
+func (self *FlowResponder) SetStatus(s *crypto_proto.VeloStatus) {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	self.status = proto.Clone(s).(*crypto_proto.VeloStatus)
 }
 
 func (self *FlowResponder) Close() {
@@ -113,7 +137,7 @@ func (self *FlowResponder) GetStatus() *crypto_proto.VeloStatus {
 		self.status.Duration = int64(self.status.LastActive-self.status.FirstActive) * 1000
 	}
 
-	status := proto.Clone(&self.status).(*crypto_proto.VeloStatus)
+	status := proto.Clone(self.status).(*crypto_proto.VeloStatus)
 	self.mu.Unlock()
 
 	return status
@@ -154,6 +178,17 @@ func (self *FlowResponder) AddResponse(message *crypto_proto.VeloMessage) {
 
 	// Check flow limits. Must be done without a lock on the responder.
 	if message.FileBuffer != nil {
+		uncompressed_size := uint64(len(message.FileBuffer.Data))
+
+		if uncompressed_size > 0 &&
+			self.flow_context.req.Compression == crypto_proto.FlowRequest_ZLIB {
+			compressed, err := utils.Compress(message.FileBuffer.Data)
+			if err == nil {
+				message.FileBuffer.UncompressedLength = uncompressed_size
+				message.FileBuffer.Data = compressed
+			}
+		}
+
 		err := self.flow_context.ChargeBytes(
 			uint64(message.FileBuffer.DataLength))
 		if err != nil {
@@ -165,6 +200,26 @@ func (self *FlowResponder) AddResponse(message *crypto_proto.VeloMessage) {
 	}
 
 	if message.VQLResponse != nil {
+		name := ""
+		if message.VQLResponse.Query != nil {
+			name = message.VQLResponse.Query.Name
+		}
+
+		uncompressed_size := uint64(len(message.VQLResponse.JSONLResponse))
+		if uncompressed_size > 0 &&
+			self.flow_context.req.Compression == crypto_proto.FlowRequest_ZLIB {
+
+			compressed, err := utils.Compress(
+				[]byte(message.VQLResponse.JSONLResponse))
+			if err == nil {
+				message.VQLResponse.UncompressedSize = uncompressed_size
+				message.VQLResponse.CompressedJsonResponse = compressed
+				message.VQLResponse.JSONLResponse = ""
+				message.VQLResponse.ByteOffset = self.flow_context.GetJSONLBytes(name)
+			}
+		}
+		self.flow_context.ChargeJSONLBytes(name, uncompressed_size)
+
 		err := self.flow_context.ChargeRows(message.VQLResponse.TotalRows)
 		if err != nil {
 			self.RaiseError(self.ctx, err.Error())
@@ -190,7 +245,7 @@ collection as error immediately but the collection continues to
 run.
 
 Our concept of what an error represents has evolved over time. It
-is difficult to know what to do when a VQL query enounters an
+is difficult to know what to do when a VQL query encounters an
 error or even what an error means.
 
 For example, if the VQL query tries to parse a certain file but
@@ -199,15 +254,15 @@ on context. Most of the time we want to just report the issue and
 move on.
 
 VQL always continues running when encountering an error. This
-simplifies writing the queries (because we dont need to deal with
+simplifies writing the queries (because we don't need to deal with
 errors all the time). But we need to report the error, usually via
 the query log.
 
 When a user collects an artifact, the GUI shows the success status
-of the artifact. What consitutes success is really subjecting and
+of the artifact. What constitutes success is really subjective and
 depends on the context of the artifact.
 
-Because we dont really know we leave it to the VQL to determine if
+Because we don't really know we leave it to the VQL to determine if
 the collection should be marked as failed. If the VQL logs any
 message at ERROR level, we deem the collection to have
 failed. However, the query is **NOT** aborted - it keeps running
@@ -296,7 +351,14 @@ func (self *FlowResponder) Return(ctx context.Context) {
 // right away, but queue it locally and combine with other log
 // messages for self.flushLogMessages() to send.
 func (self *FlowResponder) Log(ctx context.Context, level string, msg string) {
-	// We dont need to hold the lock because we are just delegating to
+	// If the log message looks like an error then mark it as an
+	// error.
+	if level != logging.ERROR &&
+		self.logErrorRegex.FindStringIndex(msg) != nil {
+		level = logging.ERROR
+	}
+
+	// We don't need to hold the lock because we are just delegating to
 	// the flow context.
 	self.flow_context.AddLogMessage(ctx, level, msg)
 

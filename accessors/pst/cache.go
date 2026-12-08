@@ -1,5 +1,7 @@
-//go:build !arm && !mips
-// +build !arm,!mips
+//go:build !arm && !mips && !(linux && 386)
+// +build !arm
+// +build !mips
+// +build !linux !386
 
 package pst
 
@@ -48,14 +50,13 @@ func (self *PSTFile) GetPath(id pst.Identifier) string {
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	res, _ := self.paths[id]
+	res := self.paths[id]
 	return res
 }
 
 func (self *PSTFile) setPath(parent_id, id pst.Identifier, name string) {
-	root, _ := self.paths[parent_id]
-	new_path := path.Join(root, name)
-	self.paths[id] = new_path
+	root := self.paths[parent_id]
+	self.paths[id] = path.Join(root, name)
 }
 
 func (self *PSTFile) walkFolders(folder *pst.Folder) error {
@@ -68,7 +69,10 @@ func (self *PSTFile) walkFolders(folder *pst.Folder) error {
 		self.setPath(folder.Identifier, subFolder.Identifier, subFolder.Name)
 
 		// Walk the children
-		self.walkFolders(&subFolder)
+		err := self.walkFolders(&subFolder)
+		if err != nil {
+			return err
+		}
 
 		messageIterator, err := subFolder.GetMessageIterator()
 		if err != nil {
@@ -144,7 +148,7 @@ func (self *PSTFile) Close() {
 	self.refs--
 }
 
-// Used to open a fixed attachement for reading.
+// Used to open a fixed attachment for reading.
 func (self *PSTFile) GetAttachment(att_id pst.Identifier) (
 	res *pst.Attachment, closer func(), err error) {
 
@@ -184,12 +188,12 @@ func (self *PSTCache) Close() {
 // Opens the PST file or get it from cache.
 func (self *PSTCache) Open(
 	scope vfilter.Scope,
-	accessor_name string, path *accessors.OSPath) (*PSTFile, error) {
+	accessor accessors.FileSystemAccessor, path *accessors.OSPath) (*PSTFile, error) {
 
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
-	key := accessor_name + path.String()
+	key := accessor.Describe().Name + path.String()
 	pst_file_any, err := self.lru.Get(key)
 	// Cache hit
 	if err == nil {
@@ -198,12 +202,7 @@ func (self *PSTCache) Open(
 		return res, nil
 	}
 
-	// Open it the old fasioned way.
-	accessor, err := accessors.GetAccessor(accessor_name, scope)
-	if err != nil {
-		return nil, err
-	}
-
+	// Open it the old fashioned way.
 	reader, err := accessor.OpenWithOSPath(path)
 	if err != nil {
 		return nil, err
@@ -233,9 +232,7 @@ func (self *PSTCache) Open(
 
 	res.IncRef()
 
-	self.lru.Set(key, res)
-
-	return res, nil
+	return res, self.lru.Set(key, res)
 }
 
 func GetPSTCache(scope vfilter.Scope) *PSTCache {
@@ -266,7 +263,7 @@ func GetPSTCache(scope vfilter.Scope) *PSTCache {
 	}
 
 	cache.lru.SetCacheSizeLimit(cache_size)
-	cache.lru.SetTTL(time.Second * time.Duration(cache_time))
+	_ = cache.lru.SetTTL(time.Second * time.Duration(cache_time))
 
 	cache.lru.SetExpirationCallback(
 		func(key string, value interface{}) error {
@@ -279,7 +276,7 @@ func GetPSTCache(scope vfilter.Scope) *PSTCache {
 		})
 
 	root_scope := vql_subsystem.GetRootScope(scope)
-	root_scope.AddDestructor(func() {
+	_ = root_scope.AddDestructor(func() {
 		cache.Close()
 	})
 	vql_subsystem.CacheSet(root_scope, PSTCacheTag, cache)

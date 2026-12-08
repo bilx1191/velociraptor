@@ -1,0 +1,254 @@
+# Test VQL Function default args.
+Query: LET Foo(X, Y=3, Z=ExternalParam + "World") =
+   format(format="%v: Sum of %v and %v is %v", args=[Z, X, Y, X + Y])
+
+Output: []
+
+# Omit the default parameter and then set it.
+Query: SELECT Foo(X=5), Foo(X=5, Y=4) FROM scope()
+Output: [
+ {
+  "Foo(X=5)": "Hello World: Sum of 5 and 3 is 8",
+  "Foo(X=5, Y=4)": "Hello World: Sum of 5 and 4 is 9"
+ }
+]
+
+# Default values are resolved from the calling scope so Z will now
+# be a different thing.
+Query: LET ExternalParam <= "Goodby"
+Output: []
+
+Query: SELECT Foo(X=5), Foo(X=5, Y=4) FROM scope()
+Output: [
+ {
+  "Foo(X=5)": "GoodbyWorld: Sum of 5 and 3 is 8",
+  "Foo(X=5, Y=4)": "GoodbyWorld: Sum of 5 and 4 is 9"
+ }
+]
+
+# Stored query with default args (the order does not matter).
+Query: LET Query(X = 5, Y) = SELECT X + Y FROM scope()
+Output: []
+
+Query: SELECT * FROM Query(Y=3)
+Output: [
+ {
+  "X + Y": 8
+ }
+]
+
+# Parameter definitions with escaped identifiers
+Query: LET Foo(`X.Y`, `X.Z` = 5) = `X.Y` + `X.Z`
+Output: []
+
+Query: SELECT Foo(`X.Y` = 3) FROM scope()
+Output: [
+ {
+  "Foo(`X.Y`=3)": 8
+ }
+]
+
+# Test that the verifier understands default values
+Query: SELECT verify(artifact=Broken1) AS Broken1, verify(artifact=Broken2) AS Broken2, verify(artifact=Ok1) AS Ok1 FROM scope()
+Output: [
+ {
+  "Broken1": {
+   "Artifact": "name: NotCallingRequiredArg\nsources:\n- query: |\n    LET Foo(X, Y=1) = X+Y\n    SELECT Foo() FROM scope()\n",
+   "Permissions": null,
+   "Errors": [
+    {
+     "Target": "",
+     "Name": "artifact_vql_error",
+     "Message": "%[1]v: query: %[2]v",
+     "Args": [
+      "NotCallingRequiredArg",
+      {
+       "Target": "",
+       "Name": "required_arg_missing",
+       "Message": "While calling VQL definition %[2]v(), required arg %[1]v is not provided",
+       "Args": [
+        "X",
+        "Foo"
+       ],
+       "Pos": {
+        "Pos": {
+         "Filename": "",
+         "Offset": 8,
+         "Line": 1,
+         "Column": 9
+        },
+        "EndPos": {
+         "Filename": "",
+         "Offset": 9,
+         "Line": 1,
+         "Column": 10
+        }
+       }
+      }
+     ],
+     "Pos": {
+      "Pos": {
+       "Filename": "",
+       "Offset": 0,
+       "Line": 0,
+       "Column": 0
+      },
+      "EndPos": {
+       "Filename": "",
+       "Offset": 0,
+       "Line": 0,
+       "Column": 0
+      }
+     }
+    }
+   ],
+   "Warnings": null,
+   "Definitions": {
+    "Foo": {
+     "Type": "definition",
+     "Name": "Foo",
+     "Args": [
+      "X",
+      "Y"
+     ],
+     "Defaults": [
+      "Y"
+     ]
+    }
+   },
+   "Suppressions": null
+  },
+  "Broken2": {
+   "Artifact": "name: CallingBadArg\nsources:\n- query: |\n    LET Foo(X, Y=1) = X+Y\n    SELECT Foo(Z=1) FROM scope()\n",
+   "Permissions": null,
+   "Errors": [
+    {
+     "Target": "",
+     "Name": "artifact_vql_error",
+     "Message": "%[1]v: query: %[2]v",
+     "Args": [
+      "CallingBadArg",
+      {
+       "Target": "",
+       "Name": "invalid_arg",
+       "Message": "Invalid arg %[1]v for VQL definition %[2]v",
+       "Args": [
+        "Z",
+        "Foo"
+       ],
+       "Pos": {
+        "Pos": {
+         "Filename": "",
+         "Offset": 33,
+         "Line": 2,
+         "Column": 12
+        },
+        "EndPos": {
+         "Filename": "",
+         "Offset": 36,
+         "Line": 2,
+         "Column": 15
+        }
+       }
+      }
+     ],
+     "Pos": {
+      "Pos": {
+       "Filename": "",
+       "Offset": 0,
+       "Line": 0,
+       "Column": 0
+      },
+      "EndPos": {
+       "Filename": "",
+       "Offset": 0,
+       "Line": 0,
+       "Column": 0
+      }
+     }
+    },
+    {
+     "Target": "",
+     "Name": "artifact_vql_error",
+     "Message": "%[1]v: query: %[2]v",
+     "Args": [
+      "CallingBadArg",
+      {
+       "Target": "",
+       "Name": "required_arg_missing",
+       "Message": "While calling VQL definition %[2]v(), required arg %[1]v is not provided",
+       "Args": [
+        "X",
+        "Foo"
+       ],
+       "Pos": {
+        "Pos": {
+         "Filename": "",
+         "Offset": 8,
+         "Line": 1,
+         "Column": 9
+        },
+        "EndPos": {
+         "Filename": "",
+         "Offset": 9,
+         "Line": 1,
+         "Column": 10
+        }
+       }
+      }
+     ],
+     "Pos": {
+      "Pos": {
+       "Filename": "",
+       "Offset": 0,
+       "Line": 0,
+       "Column": 0
+      },
+      "EndPos": {
+       "Filename": "",
+       "Offset": 0,
+       "Line": 0,
+       "Column": 0
+      }
+     }
+    }
+   ],
+   "Warnings": null,
+   "Definitions": {
+    "Foo": {
+     "Type": "definition",
+     "Name": "Foo",
+     "Args": [
+      "X",
+      "Y"
+     ],
+     "Defaults": [
+      "Y"
+     ]
+    }
+   },
+   "Suppressions": null
+  },
+  "Ok1": {
+   "Artifact": "name: NotCallingRequiredArg\nsources:\n- query: |\n    LET Foo(X, Y=1) = X+Y\n    SELECT Foo(X=1), Foo(X=1, Y=5) FROM scope()\n",
+   "Permissions": null,
+   "Errors": null,
+   "Warnings": null,
+   "Definitions": {
+    "Foo": {
+     "Type": "definition",
+     "Name": "Foo",
+     "Args": [
+      "X",
+      "Y"
+     ],
+     "Defaults": [
+      "Y"
+     ]
+    }
+   },
+   "Suppressions": null
+  }
+ }
+]
+

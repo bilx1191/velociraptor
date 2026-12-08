@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"html"
-	"io/ioutil"
 	"net/url"
 	"os"
 	"regexp"
@@ -16,13 +15,13 @@ import (
 	"time"
 
 	"github.com/Velocidex/ordereddict"
-	"github.com/Velocidex/yaml/v2"
 	"github.com/go-errors/errors"
 	"www.velocidex.com/golang/velociraptor/accessors"
 	"www.velocidex.com/golang/velociraptor/acls"
 	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/file_store/path_specs"
@@ -33,7 +32,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/result_sets"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
-	"www.velocidex.com/golang/velociraptor/vql"
+	"www.velocidex.com/golang/velociraptor/utils/yaml"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/vfilter"
 	"www.velocidex.com/golang/vfilter/arg_parser"
@@ -115,10 +114,12 @@ func (self ExportNotebookFunction) Call(ctx context.Context,
 
 func (self ExportNotebookFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:     "notebook_export",
-		Doc:      "Exports a notebook to a zip file or HTML.",
-		ArgType:  type_map.AddType(scope, &ExportNotebookArg{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.PREPARE_RESULTS).Build(),
+		Name:    "notebook_export",
+		Doc:     "Exports a notebook to a zip file or HTML.",
+		ArgType: type_map.AddType(scope, &ExportNotebookArg{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			ExecutionContext(vql_subsystem.MasterExecutionContext).
+			Permissions(acls.PREPARE_RESULTS).Build(),
 	}
 }
 
@@ -370,7 +371,7 @@ func ExportNotebookToZip(
 		cell_path_manager := notebook_path_manager.Cell(cell_id, version)
 
 		// Copy cell contents
-		err = copyUploads(ctx, config_obj,
+		err := copyUploads(ctx, config_obj,
 			cell_path_manager.Directory(),
 			exported_path_manager.CellDirectory(cell_id),
 			zip_writer, file_store_factory)
@@ -382,7 +383,7 @@ func ExportNotebookToZip(
 
 	wg.Add(1)
 
-	// Write the bulk of the data asyncronously.
+	// Write the bulk of the data asynchronously.
 	go func() {
 		defer wg.Done()
 
@@ -419,7 +420,7 @@ func ExportNotebookToZip(
 		// are none in the notebook - so this is not an error.
 		// Attachments are added to the notebook when the user pastes
 		// them into it (e.g. an image)
-		err = copyUploads(ctx, config_obj,
+		err := copyUploads(ctx, config_obj,
 			notebook_path_manager.AttachmentDirectory(),
 			exported_path_manager.AttachmentRoot(),
 			zip_writer, file_store_factory)
@@ -434,14 +435,19 @@ func ExportNotebookToZip(
 		}
 		defer f.Close()
 
-		_, err = f.Write(serialized)
+		_, _ = f.Write(serialized)
 	}()
 
-	services.LogAudit(ctx,
+	err = services.LogAudit(ctx,
 		config_obj, principal, "ExportNotebook",
 		ordereddict.NewDict().
 			Set("notebook_id", notebook_id).
 			Set("output_filename", output_filename))
+
+	if err != nil {
+		logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+		logger.Error("<red>ExportNotebook</> %v %v", principal, notebook_id)
+	}
 
 	return output_filename, nil
 }
@@ -495,8 +501,7 @@ func ExportNotebookToHTML(
 	notebook_path_manager := paths.NewNotebookPathManager(notebook_id)
 	output_filename := notebook_path_manager.HtmlExport(preferred_name)
 
-	wg.Add(1)
-	go func() (api.FSPathSpec, error) {
+	exporter_func := func() (api.FSPathSpec, error) {
 		defer wg.Done()
 		defer cancel()
 
@@ -528,7 +533,8 @@ func ExportNotebookToHTML(
 			return nil, err
 		}
 
-		_, err = tee_writer.Write([]byte(fmt.Sprintf(HtmlPreable, notebook.Name)))
+		_, err = fmt.Fprintf(tee_writer, HtmlPreable,
+			html.EscapeString(notebook.Name))
 		if err != nil {
 			return nil, err
 		}
@@ -566,7 +572,7 @@ func ExportNotebookToHTML(
 			stats.Hash = hex.EncodeToString(sha_sum.Sum(nil))
 			stats.TotalDuration = uint64(time.Now().Unix()) - stats.Timestamp
 
-			export_manager.SetContainerStats(ctx, config_obj, stats, opts)
+			_ = export_manager.SetContainerStats(ctx, config_obj, stats, opts)
 		}()
 
 		for _, cell_md := range notebook.CellMetadata {
@@ -590,7 +596,7 @@ func ExportNotebookToHTML(
 					return "", err
 				}
 
-				data, err := ioutil.ReadAll(fd)
+				data, err := utils.ReadAllWithLimit(fd, constants.MAX_MEMORY)
 				if err != nil {
 					return "", err
 				}
@@ -664,7 +670,8 @@ func ExportNotebookToHTML(
 						continue
 					}
 
-					data, err := ioutil.ReadAll(fd)
+					data, err := utils.ReadAllWithLimit(fd,
+						constants.MAX_MEMORY)
 					if err != nil {
 						continue
 					}
@@ -689,13 +696,26 @@ func ExportNotebookToHTML(
 		}
 
 		return output_filename, nil
+	}
+
+	wg.Add(1)
+	go func() {
+		_, err := exporter_func()
+		if err != nil {
+			logger := logging.GetLogger(config_obj, &logging.GUIComponent)
+			logger.Error("<red>ExportNotebookToHTML</>: %v", err)
+		}
 	}()
 
-	services.LogAudit(ctx,
+	err := services.LogAudit(ctx,
 		config_obj, principal, "ExportNotebook",
 		ordereddict.NewDict().
 			Set("notebook_id", notebook_id).
 			Set("output_filename", output_filename))
+	if err != nil {
+		logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+		logger.Error("<red>ExportNotebook</> %v %v", principal, notebook_id)
+	}
 
 	return output_filename, nil
 }
@@ -755,15 +775,10 @@ func convertCSVTags(
 		}
 
 		output.WriteString("  <tr>\n")
-		for _, header := range row.Keys() {
-			value, pres := row.Get(header)
-			if !pres {
-				value = ""
-			}
+		for _, v := range row.Values() {
 			output.WriteString(
 				fmt.Sprintf("    <td>%s</td>\n",
-					html.EscapeString(
-						fmt.Sprintf("%v", value))))
+					html.EscapeString(fmt.Sprintf("%v", v))))
 		}
 		output.WriteString("  </tr>\n")
 	}

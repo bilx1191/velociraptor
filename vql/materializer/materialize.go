@@ -5,14 +5,14 @@ package materializer
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/Velocidex/ordereddict"
 	"www.velocidex.com/golang/velociraptor/constants"
+	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/utils"
-	"www.velocidex.com/golang/velociraptor/utils/tempfile"
 	utils_tempfile "www.velocidex.com/golang/velociraptor/utils/tempfile"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/velociraptor/vql/filesystem"
@@ -28,10 +28,12 @@ const (
 
 // A materializer that works off a disk file.
 type TempFileMatrializer struct {
+	mu sync.Mutex
+
 	filename string
 	tempfile io.Closer
 	writer   *bufio.Writer
-	lf       []byte
+	size     int
 }
 
 func NewTempFileMatrializer(
@@ -39,7 +41,7 @@ func NewTempFileMatrializer(
 	name string, rows []types.Row) (*TempFileMatrializer, error) {
 
 	// name is a VQL identifier so should be safe.
-	tmpfile, err := tempfile.TempFile(
+	tmpfile, err := utils_tempfile.TempFile(
 		"VQL_" + utils.SanitizeString(name) + "_.jsonl")
 	if err != nil {
 		return nil, err
@@ -47,9 +49,12 @@ func NewTempFileMatrializer(
 	utils_tempfile.AddTmpFile(tmpfile.Name())
 
 	root_scope := vql_subsystem.GetRootScope(scope)
-	root_scope.AddDestructor(func() {
-		filesystem.RemoveFile(0, tmpfile.Name(), root_scope)
+	err = root_scope.AddDestructor(func() {
+		filesystem.RemoveTmpFile(0, tmpfile.Name(), root_scope)
 	})
+	if err != nil {
+		return nil, err
+	}
 
 	result := &TempFileMatrializer{
 		filename: tmpfile.Name(),
@@ -68,9 +73,27 @@ func NewTempFileMatrializer(
 	return result, nil
 }
 
+func (self *TempFileMatrializer) Len() int {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	return self.size
+}
+
+// Reducing this materializer could expand a massive array into a
+// single list in memory. So we do not actually support this.
+func (self *TempFileMatrializer) Reduce(ctx context.Context) types.Any {
+	return vfilter.Null{}
+}
+
+func (self *TempFileMatrializer) ReduceWithScope(
+	ctx context.Context, scope vfilter.Scope) types.Any {
+	return vfilter.Null{}
+}
+
 func (self *TempFileMatrializer) Materialize(
 	ctx context.Context, scope types.Scope) types.Any {
-	return &types.Null{}
+	return self
 }
 
 func (self *TempFileMatrializer) Close() {
@@ -89,16 +112,24 @@ func (self *TempFileMatrializer) WriteRow(row types.Row) error {
 		return err
 	}
 
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	self.size++
+
 	return self.writer.WriteByte('\n')
 }
 
 // Support StoredQuery protocol.
-func (self TempFileMatrializer) Eval(
+func (self *TempFileMatrializer) Eval(
 	ctx context.Context, scope types.Scope) <-chan types.Row {
 	output_chan := make(chan vfilter.Row)
 
 	go func() {
 		defer close(output_chan)
+
+		self.mu.Lock()
+		defer self.mu.Unlock()
 
 		fd, err := os.Open(self.filename)
 		if err != nil {
@@ -107,7 +138,7 @@ func (self TempFileMatrializer) Eval(
 		}
 		defer fd.Close()
 
-		reader := bufio.NewReader(fd)
+		reader := bufio.NewReaderSize(fd, constants.BLOCK_SIZE)
 		for {
 			select {
 			case <-ctx.Done():
@@ -138,17 +169,12 @@ func (self TempFileMatrializer) Eval(
 }
 
 // Support Associative protocol
-func (self TempFileMatrializer) Applicable(a types.Any, b types.Any) bool {
+func (self *TempFileMatrializer) Applicable(a types.Any, b types.Any) bool {
 	_, ok := a.(*TempFileMatrializer)
-	if !ok {
-		return false
-	}
-
-	return true
+	return ok
 }
 
-// Just deletegate to our contained rows array.
-func (self TempFileMatrializer) GetMembers(
+func (self *TempFileMatrializer) GetMembers(
 	scope types.Scope, a types.Any) []string {
 	return nil
 }
@@ -165,7 +191,7 @@ func (self TempFileMatrializer) GetMembers(
 // memory materializer will be used so this will still work for
 // queries with a small number of rows but not work at all for larger
 // number.
-func (self TempFileMatrializer) Associative(
+func (self *TempFileMatrializer) Associative(
 	scope types.Scope, a types.Any, b types.Any) (res types.Any, pres bool) {
 	return &vfilter.Null{}, false
 }
@@ -186,7 +212,7 @@ func (self *TempFileMatrializer) MarshalJSON() ([]byte, error) {
 // An object implementing the ScopeMaterializer interface. This
 // materializer backs the data into memory until reading the limit and
 // then stores the data in a temp file on disk transparently.  You can
-// control the limit of the materialized threashold by setting the
+// control the limit of the materialized threshold by setting the
 // VQL_MATERIALIZE_ROW_LIMIT variable (default is 1000 rows)
 type Materializer struct{}
 
@@ -236,6 +262,7 @@ func (self Materializer) Materialize(
 	}
 
 	if file_writer != nil {
+		scope.Log("WARN:Materialized %v rows", file_writer.size)
 		return file_writer
 	}
 	return materializer.NewInMemoryMatrializer(rows)

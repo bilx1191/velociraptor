@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Velocidex/ordereddict"
+	"www.velocidex.com/golang/velociraptor/accessors/file"
 	"www.velocidex.com/golang/velociraptor/acls"
 	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	"www.velocidex.com/golang/velociraptor/artifacts"
@@ -19,7 +20,6 @@ import (
 	"www.velocidex.com/golang/velociraptor/reporting"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/velociraptor/vql/functions"
 	"www.velocidex.com/golang/vfilter"
@@ -31,7 +31,7 @@ var (
 )
 
 type CollectPluginArgs struct {
-	Artifacts           []string            `vfilter:"required,field=artifacts,doc=A list of artifacts to collect."`
+	Artifacts           []string            `vfilter:"optional,field=artifacts,doc=A list of artifacts to collect."`
 	Output              string              `vfilter:"optional,field=output,doc=A path to write the output file on."`
 	Report              string              `vfilter:"optional,field=report,doc=A path to write the report on (deprecated and ignored)."`
 	Args                vfilter.Any         `vfilter:"optional,field=args,doc=Optional parameters."`
@@ -60,7 +60,7 @@ func (self CollectPlugin) Call(
 
 	go func() {
 		defer close(output_chan)
-		defer vql_subsystem.RegisterMonitor("collect", args)()
+		defer vql_subsystem.RegisterMonitor(ctx, "collect", args)()
 
 		// This plugin allows one to create files (for the output
 		// zip), It is very privileged.
@@ -88,9 +88,12 @@ func (self CollectPlugin) Call(
 		collection_manager.remapping = arg.Remapping
 
 		// Make sure the Close() is called under any circumstances.
-		vql_subsystem.GetRootScope(scope).AddDestructor(func() {
+		err = vql_subsystem.GetRootScope(scope).AddDestructor(func() {
 			collection_manager.Close()
 		})
+		if err != nil {
+			scope.Log("collect: %v", err)
+		}
 
 		defer func() {
 			err := collection_manager.Close()
@@ -99,7 +102,8 @@ func (self CollectPlugin) Call(
 			}
 		}()
 
-		request, err := self.configureCollection(ctx, collection_manager, arg)
+		request, err := self.configureCollection(
+			ctx, scope, collection_manager, arg)
 		if err != nil {
 			scope.Log("collect: %v", err)
 			return
@@ -118,8 +122,10 @@ func (self CollectPlugin) Call(
 
 // Configures the collection manager with the provided args.
 func (self CollectPlugin) configureCollection(
-	ctx context.Context, manager *collectionManager, arg *CollectPluginArgs) (
-	*flows_proto.ArtifactCollectorArgs, error) {
+	ctx context.Context,
+	scope vfilter.Scope,
+	manager *collectionManager,
+	arg *CollectPluginArgs) (*flows_proto.ArtifactCollectorArgs, error) {
 
 	format, err := reporting.GetContainerFormat(arg.Format)
 	if err != nil {
@@ -152,6 +158,12 @@ func (self CollectPlugin) configureCollection(
 	// If required create an output container
 	if arg.Output != "" {
 
+		// Make sure we are allowed to write there.
+		output, err := file.CheckPath(arg.Output)
+		if err != nil {
+			return nil, err
+		}
+
 		// Set any metadata for the container.
 		if !utils.IsNil(arg.Metadata) {
 			manager.SetMetadata(arg.Metadata)
@@ -159,7 +171,7 @@ func (self CollectPlugin) configureCollection(
 
 		// Build the container to receive the output from the
 		// queries. The container may be password protected.
-		err = manager.MakeContainer(arg.Output, arg.Password, arg.Level)
+		err = manager.MakeContainer(output, arg.Password, arg.Level)
 		if err != nil {
 			return nil, err
 		}
@@ -176,7 +188,8 @@ func (self CollectPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *
 		Name:     "collect",
 		Doc:      "Collect artifacts into a local file.",
 		ArgType:  type_map.AddType(scope, &CollectPluginArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_WRITE).Build(),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_WRITE).Build(),
+		Version:  2,
 	}
 }
 
@@ -186,48 +199,21 @@ func getArtifactCollectorArgs(
 	ctx context.Context, config_obj *config_proto.Config,
 	repository services.Repository,
 	scope vfilter.Scope,
-	arg *CollectPluginArgs) (*flows_proto.ArtifactCollectorArgs, error) {
+	arg *CollectPluginArgs) (res *flows_proto.ArtifactCollectorArgs, err error) {
 
-	request := &flows_proto.ArtifactCollectorArgs{
-		Artifacts: arg.Artifacts,
-	}
+	request := &flows_proto.ArtifactCollectorArgs{}
 
-	err := AddSpecProtobuf(ctx, config_obj,
-		repository, scope, arg.Args, request)
+	request.Specs, request.Artifacts, err = AddSpecProtobuf(
+		ctx, config_obj, repository, scope, arg.Args, arg.Artifacts)
 	if err != nil {
 		return nil, err
+	}
+
+	if len(request.Artifacts) == 0 {
+		return nil, fmt.Errorf("No artifacts to collect!")
 	}
 
 	return request, nil
-}
-
-func convertToArtifactSpecs(spec vfilter.Any) (*ordereddict.Dict, error) {
-	serialized, err := json.Marshal(spec)
-	if err != nil {
-		return nil, err
-	}
-	specs := []*flows_proto.ArtifactSpec{}
-	err = json.Unmarshal(serialized, &specs)
-	if err != nil {
-		spec := &flows_proto.ArtifactSpec{}
-		err = json.Unmarshal(serialized, spec)
-		if err != nil {
-			return nil, err
-		}
-		specs = append(specs, spec)
-	}
-
-	spec_dict := ordereddict.NewDict()
-	for _, spec := range specs {
-		env := ordereddict.NewDict()
-		if spec.Parameters != nil {
-			for _, item := range spec.Parameters.Env {
-				env.Set(item.Key, item.Value)
-			}
-		}
-		spec_dict.Set(spec.Artifact, env)
-	}
-	return spec_dict, nil
 }
 
 // Builds a spec protobuf from the arg.Args that was passed. Note that
@@ -236,40 +222,39 @@ func convertToArtifactSpecs(spec vfilter.Any) (*ordereddict.Dict, error) {
 func AddSpecProtobuf(
 	ctx context.Context, config_obj *config_proto.Config,
 	repository services.Repository,
-	scope vfilter.Scope, spec vfilter.Any,
-	request *flows_proto.ArtifactCollectorArgs) error {
+	scope vfilter.Scope,
+	spec vfilter.Any,
+	artifacts []string) (res []*flows_proto.ArtifactSpec,
+	artifact_names []string, err error) {
 
-	// The spec might be received from Flow.request.specs already
-	// which would make it in protobuf form.
-	_, pres := scope.Associative(spec, "artifact")
-	if pres {
-		spec_dict, err := convertToArtifactSpecs(spec)
-		if err == nil {
-			spec = spec_dict
-		}
+	spec_dict, err := utils.ConvertToArtifactSpecs(spec)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	for _, name := range scope.GetMembers(spec) {
-		artifact_definitions, pres := repository.Get(ctx, config_obj, name)
+	seen := make(map[string]bool)
+
+	for _, item := range spec_dict.Items() {
+		artifact_definitions, pres := repository.Get(ctx, config_obj, item.Key)
 		if !pres {
 			// Artifact not known
-			return fmt.Errorf(`Parameter refers to an unknown artifact (%v). The parameter should be of the form {"Custom.Artifact.Name":{"arg":"value"}}`, name)
+			return nil, nil, fmt.Errorf(`Parameter refers to an unknown artifact (%v). The parameter should be of the form {"Custom.Artifact.Name":{"arg":"value"}}`, item.Key)
 		}
 
 		// Check that we are allowed to collect this artifact
 		err := CheckArtifactCollection(scope, artifact_definitions)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 
 		spec_proto := &flows_proto.ArtifactSpec{
-			Artifact:   name,
+			Artifact:   item.Key,
 			Parameters: &flows_proto.ArtifactParameters{},
 		}
 
-		spec_parameters, pres := scope.Associative(spec, name)
+		spec_parameters, pres := item.Value.(*ordereddict.Dict)
 		if !pres {
-			continue
+			return nil, nil, fmt.Errorf(`Parameters of artifact (%v) have incorrect types. The parameter should be of the form {"Custom.Artifact.Name":{"arg":"value"}}`, item.Key)
 		}
 
 		// The parameters dict provided in the spec is a
@@ -360,7 +345,11 @@ func AddSpecProtobuf(
 
 			case "json", "json_array":
 				if !is_str {
-					value_str = json.StringIndent(value_any)
+					value, err := json.MarshalIndent(value_any)
+					if err != nil {
+						return nil, nil, err
+					}
+					value_str = string(value)
 				}
 			}
 
@@ -371,10 +360,23 @@ func AddSpecProtobuf(
 				})
 		}
 
-		request.Specs = append(request.Specs, spec_proto)
+		res = append(res, spec_proto)
+		artifact_names = append(artifact_names, spec_proto.Artifact)
+		seen[spec_proto.Artifact] = true
+
 	}
 
-	return nil
+	for _, artifact := range artifacts {
+		_, pres := seen[artifact]
+		if !pres {
+			res = append(res, &flows_proto.ArtifactSpec{
+				Artifact: artifact,
+			})
+			artifact_names = append(artifact_names, artifact)
+		}
+	}
+
+	return res, artifact_names, nil
 }
 
 // Check if the artifact can be added or modified.
@@ -385,9 +387,9 @@ func CheckArtifactModification(
 	var ok bool
 	var err error
 
-	acl_manager, ok := artifacts.GetACLManager(scope)
-	if !ok {
-		return nil
+	acl_manager, err := artifacts.GetACLManager(scope)
+	if err != nil {
+		return err
 	}
 
 	switch strings.ToUpper(artifact.Type) {
@@ -418,9 +420,9 @@ func CheckArtifactCollection(
 	var ok bool
 	var err error
 
-	acl_manager, ok := artifacts.GetACLManager(scope)
-	if !ok {
-		return nil
+	acl_manager, err := artifacts.GetACLManager(scope)
+	if err != nil {
+		return err
 	}
 
 	switch strings.ToUpper(artifact.Type) {

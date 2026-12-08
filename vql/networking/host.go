@@ -7,7 +7,6 @@ import (
 
 	"github.com/Velocidex/ordereddict"
 	"www.velocidex.com/golang/velociraptor/acls"
-	"www.velocidex.com/golang/velociraptor/vql"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/velociraptor/vql/functions"
 	"www.velocidex.com/golang/velociraptor/vql/tools/dns"
@@ -29,11 +28,11 @@ func (self *HostFunction) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("host", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "host", args)()
 
 	arg := &HostFunctionArgs{}
 
-	err := vql_subsystem.CheckAccess(scope, acls.MACHINE_STATE)
+	err := vql_subsystem.CheckAccess(scope, acls.NETWORK, acls.MACHINE_STATE)
 	if err != nil {
 		scope.Log("host: %v", err)
 		return false
@@ -123,10 +122,12 @@ func (self *HostFunction) Call(ctx context.Context,
 
 func (self *HostFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:     "host",
-		Doc:      "Perform a DNS resolution.",
-		ArgType:  type_map.AddType(scope, &HostFunctionArgs{}),
-		Metadata: vql.VQLMetadata().Permissions(acls.MACHINE_STATE).Build(),
+		Name:    "host",
+		Doc:     "Perform a DNS resolution.",
+		ArgType: type_map.AddType(scope, &HostFunctionArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Permissions(
+			acls.NETWORK, acls.MACHINE_STATE).Build(),
+		Version: 2,
 	}
 }
 

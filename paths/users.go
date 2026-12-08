@@ -9,7 +9,7 @@ type UserPathManager struct {
 // Where we store user information.
 func (self UserPathManager) Path() api.DSPathSpec {
 	return USERS_ROOT.AddChild(self.Name).
-		SetType(api.PATH_TYPE_DATASTORE_PROTO).
+		SetType(api.PATH_TYPE_DATASTORE_JSON).
 		SetTag("User")
 }
 
@@ -17,6 +17,13 @@ func (self UserPathManager) Path() api.DSPathSpec {
 func (self UserPathManager) ACL() api.DSPathSpec {
 	return ACL_ROOT.AddChild(self.Name).
 		SetTag("UserACLS")
+}
+
+// Where we store the user's Notifications
+func (self UserPathManager) Notifications() api.FSPathSpec {
+	return USERS_ROOT.AddChild(self.Name, "Notifications").
+		AsFilestorePath().
+		SetType(api.PATH_TYPE_FILESTORE_JSON)
 }
 
 // Where we store the user's GUI preferences

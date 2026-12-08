@@ -18,6 +18,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/services/client_info"
 	"www.velocidex.com/golang/velociraptor/services/client_monitoring"
 	"www.velocidex.com/golang/velociraptor/services/ddclient"
+	"www.velocidex.com/golang/velociraptor/services/docs"
 	"www.velocidex.com/golang/velociraptor/services/exports"
 	"www.velocidex.com/golang/velociraptor/services/frontend"
 	"www.velocidex.com/golang/velociraptor/services/hunt_dispatcher"
@@ -28,6 +29,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/services/journal"
 	"www.velocidex.com/golang/velociraptor/services/labels"
 	"www.velocidex.com/golang/velociraptor/services/launcher"
+	"www.velocidex.com/golang/velociraptor/services/lsp"
 	"www.velocidex.com/golang/velociraptor/services/notebook"
 	"www.velocidex.com/golang/velociraptor/services/notifications"
 	"www.velocidex.com/golang/velociraptor/services/repository"
@@ -65,6 +67,8 @@ type ServiceContainer struct {
 	secrets                 services.SecretsService
 	backups                 services.BackupService
 	export_manager          services.ExportManager
+	doc_manager             services.DocManager
+	lsp_server              services.LSPServer
 }
 
 func (self *ServiceContainer) MockFrontendManager(svc services.FrontendManager) {
@@ -187,6 +191,17 @@ func (self *ServiceContainer) Indexer() (services.Indexer, error) {
 	return self.indexer, nil
 }
 
+func (self *ServiceContainer) LSPServer() (services.LSPServer, error) {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	if self.lsp_server == nil {
+		return nil, errors.New("LSP service not initialized")
+	}
+
+	return self.lsp_server, nil
+}
+
 func (self *ServiceContainer) RepositoryManager() (services.RepositoryManager, error) {
 	self.mu.Lock()
 	defer self.mu.Unlock()
@@ -239,6 +254,16 @@ func (self *ServiceContainer) Journal() (services.JournalService, error) {
 		return nil, errors.New("Journal service not ready")
 	}
 	return self.journal, nil
+}
+
+func (self *ServiceContainer) DocManager() (services.DocManager, error) {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+
+	if self.doc_manager == nil {
+		return nil, errors.New("Doc Manager service not ready")
+	}
+	return self.doc_manager, nil
 }
 
 func (self *ServiceContainer) ClientInfoManager() (services.ClientInfoManager, error) {
@@ -314,6 +339,9 @@ func (self *OrgManager) startOrg(org_record *api_proto.OrgRecord) (err error) {
 
 	orgStartCounter.Inc()
 
+	// This is a real local org mark it as such.
+	org_record.Redirected = false
+
 	org_ctx := &OrgContext{
 		record:     org_record,
 		config_obj: org_config,
@@ -378,12 +406,6 @@ func (self *OrgManager) startRootOrgServices(
 		return err
 	}
 
-	err = datastore.StartDatastore(
-		ctx, wg, org_config)
-	if err != nil {
-		return err
-	}
-
 	if spec.SchedulerService {
 		err := scheduler.StartSchedulerService(ctx, wg, org_config)
 		if err != nil {
@@ -420,6 +442,14 @@ func (self *OrgManager) startOrgFromContext(org_ctx *OrgContext) (err error) {
 		}
 		service_container.mu.Lock()
 		service_container.frontend = f
+		service_container.mu.Unlock()
+
+		// Install a dummy frontend service
+	} else {
+		service_container.mu.Lock()
+		if service_container.frontend == nil {
+			service_container.frontend = frontend.DummyFrontendService{}
+		}
 		service_container.mu.Unlock()
 	}
 
@@ -483,13 +513,23 @@ func (self *OrgManager) startOrgFromContext(org_ctx *OrgContext) (err error) {
 			return err
 		}
 
-		err = repository.LoadArtifactsFromConfig(repo_manager, org_config)
+		err = repository.LoadArtifactsFromConfig(ctx, repo_manager, org_config)
 		if err != nil {
 			return err
 		}
 
 		service_container.mu.Lock()
 		service_container.repository = repo_manager
+		service_container.mu.Unlock()
+	}
+
+	if spec.ClientInfo {
+		c, err := client_info.NewClientInfoManager(ctx, wg, org_config)
+		if err != nil {
+			return err
+		}
+		service_container.mu.Lock()
+		service_container.client_info_manager = c
 		service_container.mu.Unlock()
 	}
 
@@ -564,32 +604,22 @@ func (self *OrgManager) startOrgFromContext(org_ctx *OrgContext) (err error) {
 
 		// Load config artifacts last so they can override all the
 		// other artifacts.
-		err = repository.LoadArtifactsFromConfig(repo_manager, org_config)
+		err = repository.LoadArtifactsFromConfig(ctx, repo_manager, org_config)
 		if err != nil {
 			return err
 		}
+
+		dm, err := docs.NewDocManager(ctx, wg, org_config)
+		if err != nil {
+			return err
+		}
+
+		lsp_server := lsp.NewLSPServer(org_config)
 
 		service_container.mu.Lock()
 		service_container.repository = repo_manager
-		service_container.mu.Unlock()
-	}
-
-	if spec.HuntDispatcher {
-		hd, err := hunt_dispatcher.NewHuntDispatcher(
-			ctx, wg, org_config)
-		if err != nil {
-			return err
-		}
-
-		export_manager, err := exports.NewExportManager(
-			ctx, wg, org_config)
-		if err != nil {
-			return err
-		}
-
-		service_container.mu.Lock()
-		service_container.hunt_dispatcher = hd
-		service_container.export_manager = export_manager
+		service_container.doc_manager = dm
+		service_container.lsp_server = lsp_server
 		service_container.mu.Unlock()
 	}
 
@@ -610,18 +640,22 @@ func (self *OrgManager) startOrgFromContext(org_ctx *OrgContext) (err error) {
 		}
 	}
 
-	if spec.ClientInfo {
-		c, err := client_info.NewClientInfoManager(ctx, wg, org_config)
+	if spec.HuntDispatcher {
+		hd, err := hunt_dispatcher.NewHuntDispatcher(
+			ctx, wg, org_config)
 		if err != nil {
 			return err
 		}
-		err = c.Start(ctx, org_config, wg)
+
+		export_manager, err := exports.NewExportManager(
+			ctx, wg, org_config)
 		if err != nil {
 			return err
 		}
 
 		service_container.mu.Lock()
-		service_container.client_info_manager = c
+		service_container.hunt_dispatcher = hd
+		service_container.export_manager = export_manager
 		service_container.mu.Unlock()
 	}
 
@@ -732,8 +766,15 @@ func maybeFlushFilesOnClose(
 		defer wg.Done()
 		<-ctx.Done()
 
-		file_store.FlushFilestore(org_config)
-		datastore.FlushDatastore(org_config)
+		logger := logging.GetLogger(org_config, &logging.FrontendComponent)
+		err := file_store.FlushFilestore(org_config)
+		if err != nil {
+			logger.Error("<red>maybeFlushFilesOnClose FlushFilestore</> %v", err)
+		}
+		err = datastore.FlushDatastore(org_config)
+		if err != nil {
+			logger.Error("<red>maybeFlushFilesOnClose FlushDatastore</> %v", err)
+		}
 	}()
 
 	return nil

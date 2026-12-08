@@ -49,21 +49,30 @@ var (
 
 // Used when we deliberately want to override a registered plugin.
 func OverridePlugin(plugin vfilter.PluginGeneratorInterface) {
+	mu.Lock()
+	defer mu.Unlock()
+
 	name := plugin.Info(nil, nil).Name
 	exportedPlugins[name] = plugin
 
-	ResetGlobalScopeCache()
+	resetGlobalScopeCache()
 }
 
 // Used when we deliberately want to override a registered function.
 func OverrideFunction(function vfilter.FunctionInterface) {
+	mu.Lock()
+	defer mu.Unlock()
+
 	name := function.Info(nil, nil).Name
 	exportedFunctions[name] = function
 
-	ResetGlobalScopeCache()
+	resetGlobalScopeCache()
 }
 
 func RegisterPlugin(plugin vfilter.PluginGeneratorInterface) {
+	mu.Lock()
+	defer mu.Unlock()
+
 	name := plugin.Info(nil, nil).Name
 	_, pres := exportedPlugins[name]
 	if pres {
@@ -72,10 +81,13 @@ func RegisterPlugin(plugin vfilter.PluginGeneratorInterface) {
 
 	exportedPlugins[name] = plugin
 
-	ResetGlobalScopeCache()
+	resetGlobalScopeCache()
 }
 
 func RegisterFunction(plugin vfilter.FunctionInterface) {
+	mu.Lock()
+	defer mu.Unlock()
+
 	name := plugin.Info(nil, nil).Name
 	_, pres := exportedFunctions[name]
 	if pres {
@@ -84,13 +96,16 @@ func RegisterFunction(plugin vfilter.FunctionInterface) {
 
 	exportedFunctions[name] = plugin
 
-	ResetGlobalScopeCache()
+	resetGlobalScopeCache()
 }
 
 func RegisterProtocol(plugin vfilter.Any) {
+	mu.Lock()
+	defer mu.Unlock()
+
 	exportedProtocolImpl = append(exportedProtocolImpl, plugin)
 
-	ResetGlobalScopeCache()
+	resetGlobalScopeCache()
 }
 
 func EnforceVQLAllowList(
@@ -111,19 +126,32 @@ func EnforceVQLAllowList(
 				impl, ok = base_scope.GetPlugin(plugin_name)
 				if !ok {
 					// Cant add it - just insert a stub
-					impl = &UnimplementedPlugin{Name: plugin_name}
+					impl = NewRejectedPlugin(plugin_name)
 				}
 			}
 			new_exported_plugins[plugin_name] = impl
+		}
+
+		// Now install rejected plugins in place of all the existing
+		// plugins so we can emit the correct error message.
+		for k, v := range exportedPlugins {
+			_, pres := new_exported_plugins[k]
+			if pres {
+				continue
+			}
+
+			_, pres = v.(*UnimplementedPlugin)
+			if pres {
+				continue
+			}
+			new_exported_plugins[k] = NewRejectedPlugin(k)
 		}
 
 		exportedPlugins = new_exported_plugins
 	}
 
 	for _, deny := range deny_plugins {
-		exportedPlugins[deny] = &UnimplementedPlugin{
-			Name: deny,
-		}
+		exportedPlugins[deny] = NewRejectedPlugin(deny)
 	}
 
 	if len(allowed_functions) > 0 {
@@ -134,22 +162,36 @@ func EnforceVQLAllowList(
 				// Maybe this is provided by the base scope.
 				impl, ok = base_scope.GetFunction(func_name)
 				if !ok {
-					impl = &UnimplementedFunction{Name: func_name}
+					impl = NewRejectedFunction(func_name)
 				}
 			}
 			new_exported_functions[func_name] = impl
 		}
+
+		// Now install rejected plugins in place of all the existing
+		// plugins so we can emit the correct error message.
+		for k, v := range exportedFunctions {
+			_, pres := new_exported_functions[k]
+			if pres {
+				continue
+			}
+
+			_, pres = v.(*UnimplementedFunction)
+			if pres {
+				continue
+			}
+			new_exported_functions[k] = NewRejectedFunction(k)
+		}
+
 		exportedFunctions = new_exported_functions
 	}
 
 	for _, deny := range deny_functions {
-		exportedFunctions[deny] = &UnimplementedFunction{
-			Name: deny,
-		}
+		exportedFunctions[deny] = NewRejectedFunction(deny)
 	}
 
 	// Reset the global scope so we will be forced to recreate it.
-	globalScope = nil
+	resetGlobalScopeCache()
 
 	return nil
 }
@@ -162,19 +204,19 @@ var (
 	globalScope vfilter.Scope
 )
 
-func _makeRootScope() vfilter.Scope {
+func MakeScope() vfilter.Scope {
 	mu.Lock()
 	defer mu.Unlock()
 
+	return _makeRootScope()
+}
+
+func _makeRootScope() vfilter.Scope {
 	if globalScope == nil {
-		globalScope = MakeNewScope()
+		globalScope = _MakeNewScope()
 	}
 
 	return globalScope.NewScope()
-}
-
-func MakeScope() vfilter.Scope {
-	return _makeRootScope()
 }
 
 func GetRootScope(scope vfilter.Scope) vfilter.Scope {
@@ -191,6 +233,13 @@ func GetRootScope(scope vfilter.Scope) vfilter.Scope {
 // MakeNewScope makes a new scope from scratch. You do not need to use
 // this! use MakeScope() above which is much faster.
 func MakeNewScope() vfilter.Scope {
+	mu.Lock()
+	defer mu.Unlock()
+
+	return _MakeNewScope()
+}
+
+func _MakeNewScope() vfilter.Scope {
 	scopeCounter.Inc()
 
 	result := vfilter.NewScope()
@@ -214,5 +263,10 @@ func MakeNewScope() vfilter.Scope {
 func ResetGlobalScopeCache() {
 	mu.Lock()
 	defer mu.Unlock()
+
+	globalScope = nil
+}
+
+func resetGlobalScopeCache() {
 	globalScope = nil
 }

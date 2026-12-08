@@ -23,6 +23,7 @@ import (
 	"encoding/base32"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"path"
 	"strings"
 	"sync"
@@ -37,10 +38,14 @@ import (
 	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/logging"
+	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/services"
+	"www.velocidex.com/golang/velociraptor/services/debug"
+	"www.velocidex.com/golang/velociraptor/services/hunt_manager"
 	"www.velocidex.com/golang/velociraptor/services/journal"
 	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
+	"www.velocidex.com/golang/vfilter"
 )
 
 var (
@@ -60,7 +65,7 @@ type HuntRecord struct {
 	serialized []byte
 }
 
-// The hunt dispatcher is a singlton which keeps hunt information in
+// The hunt dispatcher is a singleton which keeps hunt information in
 // memory under lock. We can modify hunt statistics, query for
 // applicable hunts etc. Hunts are flushed to disk periodically and
 // read from disk when new hunts are created.
@@ -108,7 +113,8 @@ func (self *HuntDispatcher) participateAllConnectedClients(
 			ordereddict.NewDict().
 				Set("HuntId", hunt_id).
 				Set("ClientId", c),
-			"System.Hunt.Participation")
+			artifacts.HUNT_PARTICIPATION.
+				WithSuperUser().WithFrom(hunt_id))
 	}
 
 	return nil
@@ -117,14 +123,18 @@ func (self *HuntDispatcher) participateAllConnectedClients(
 // Applies a callback on all hunts. The callback is not allowed to
 // modify the hunts since it is getting a copy of the hunt object.
 func (self *HuntDispatcher) ApplyFuncOnHunts(
-	ctx context.Context, options services.HuntSearchOptions,
+	ctx context.Context,
+	options services.HuntSearchOptions,
+	hunt_options services.GetHuntOptions,
 	cb func(hunt *api_proto.Hunt) error) error {
-	return self.Store.ApplyFuncOnHunts(ctx, options, cb)
+	return self.Store.ApplyFuncOnHunts(ctx, options, hunt_options, cb)
 }
 
 func (self *HuntDispatcher) GetHunt(
-	ctx context.Context, hunt_id string) (*api_proto.Hunt, bool) {
-	hunt, err := self.Store.GetHunt(ctx, hunt_id)
+	ctx context.Context,
+	hunt_options services.GetHuntOptions,
+	hunt_id string) (*api_proto.Hunt, bool) {
+	hunt, err := self.Store.GetHunt(ctx, hunt_options, hunt_id)
 	if err != nil {
 		return nil, false
 	}
@@ -148,9 +158,10 @@ func (self *HuntDispatcher) GetHunt(
 // and must send mutations instead.
 func (self *HuntDispatcher) ModifyHuntObject(
 	ctx context.Context, hunt_id string,
+	hunt_options services.GetHuntOptions,
 	cb func(hunt *api_proto.Hunt) services.HuntModificationAction) services.HuntModificationAction {
 
-	return self.Store.ModifyHuntObject(ctx, hunt_id,
+	return self.Store.ModifyHuntObject(ctx, hunt_id, hunt_options,
 		func(hunt_record *HuntRecord) services.HuntModificationAction {
 			if hunt_record == nil || hunt_record.Hunt == nil {
 				return services.HuntUnmodified
@@ -168,41 +179,44 @@ func (self *HuntDispatcher) ModifyHuntObject(
 				journal, err := services.GetJournal(self.config_obj)
 				if err == nil {
 					hunt_copy := proto.Clone(hunt_record.Hunt).(*api_proto.Hunt)
-					hunt_copy.Version = utils.GetTime().Now().UnixNano()
+					incVersion(hunt_copy)
 
 					// Make sure these are pushed out ASAP to the
 					// other dispatchers.
-					journal.PushRowsToArtifact(ctx, self.config_obj,
+					_ = journal.PushRowsToArtifact(ctx, self.config_obj,
 						[]*ordereddict.Dict{
 							ordereddict.NewDict().
 								Set("HuntId", hunt_record.HuntId).
 								Set("Hunt", hunt_copy).
 								Set("TriggerParticipation", true),
 						},
-						"Server.Internal.HuntUpdate", "server", "")
+						artifacts.HUNT_UPDATE.
+							WithSuperUser().WithFrom(hunt_id))
 				}
 				return services.HuntTriggerParticipation
 
-			case services.HuntPropagateChanges:
+				// If the hunt is modified inform the minions immediately.
+			case services.HuntPropagateChanges, services.HuntFlushToDatastore:
 				// Relay the new update to all other hunt dispatchers.
 				journal, err := services.GetJournal(self.config_obj)
 				if err == nil {
 					hunt_copy := proto.Clone(hunt_record.Hunt).(*api_proto.Hunt)
 
 					// Increment the hunt version
-					hunt_copy.Version = utils.GetTime().Now().UnixNano()
+					incVersion(hunt_copy)
 
 					// Make sure these are pushed out ASAP to the
 					// other dispatchers.
-					journal.PushRowsToArtifact(ctx, self.config_obj,
+					_ = journal.PushRowsToArtifact(ctx, self.config_obj,
 						[]*ordereddict.Dict{
 							ordereddict.NewDict().
 								Set("HuntId", hunt_record.HuntId).
 								Set("Hunt", hunt_copy),
 						},
-						"Server.Internal.HuntUpdate", "server", "")
+						artifacts.HUNT_UPDATE.
+							WithSuperUser().WithFrom(hunt_id))
 				}
-				return services.HuntPropagateChanges
+				return modification
 
 			default:
 				return modification
@@ -223,12 +237,16 @@ func (self *HuntDispatcher) checkForExpiry(
 		// Check if the hunt is expired and adjust its state if so
 		now := uint64(utils.GetTime().Now().UnixNano() / 1000)
 
-		self.ApplyFuncOnHunts(ctx, services.OnlyRunningHunts,
+		var mutations []*api_proto.HuntMutation
+
+		// Collect mutations as quickly as possible to minimize locks.
+		_ = self.ApplyFuncOnHunts(ctx, services.OnlyRunningHunts,
+			services.GetHuntOptions{Request: false},
 			func(hunt_obj *api_proto.Hunt) error {
 				if hunt_obj.State == api_proto.Hunt_RUNNING &&
 					now > hunt_obj.Expires {
 
-					self.MutateHunt(ctx, config_obj,
+					mutations = append(mutations,
 						&api_proto.HuntMutation{
 							HuntId: hunt_obj.HuntId,
 							State:  api_proto.Hunt_STOPPED,
@@ -237,16 +255,30 @@ func (self *HuntDispatcher) checkForExpiry(
 				}
 				return nil
 			})
+
+		for _, m := range mutations {
+			// Even if we fail to stop one hunt, keep going to
+			// try to stop the others.
+			_ = self.MutateHunt(ctx, config_obj, m)
+		}
 	}
 }
 
 // Check for new hunts from the datastore. The master frontend will
 // also flush updated hunt records to the datastore.
 func (self *HuntDispatcher) Refresh(
-	ctx context.Context, config_obj *config_proto.Config) error {
+	ctx context.Context, config_obj *config_proto.Config,
+	force bool) error {
+
+	// Load the hunt store before checking for expiry
+	err := self.Store.Refresh(ctx, config_obj, force)
+	if err != nil {
+		return err
+	}
+
 	self.checkForExpiry(ctx, config_obj)
 
-	return self.Store.Refresh(ctx, config_obj)
+	return nil
 }
 
 func (self *HuntDispatcher) GetTags(ctx context.Context) []string {
@@ -274,6 +306,9 @@ func (self *HuntDispatcher) CreateHunt(
 		return nil, errors.New("No artifacts to collect.")
 	}
 
+	// This is a private field - do not allow the caller to set it.
+	hunt.StartRequest.CompiledCollectorArgs = nil
+
 	if hunt.CreateTime == 0 {
 		hunt.CreateTime = uint64(utils.GetTime().Now().UTC().UnixNano() / 1000)
 	}
@@ -289,6 +324,14 @@ func (self *HuntDispatcher) CreateHunt(
 
 	if hunt.Expires < hunt.CreateTime {
 		return nil, errors.New("Hunt expiry is in the past!")
+	}
+
+	// Reject a condition the hunt manager can not evaluate cheaply
+	// or at all, such as an invalid regular expression or a metadata
+	// key that is not indexed.
+	_, err := hunt_manager.ValidateHuntCondition(config_obj, hunt.Condition)
+	if err != nil {
+		return nil, err
 	}
 
 	// Set the artifacts information in the hunt object itself.
@@ -335,8 +378,7 @@ func (self *HuntDispatcher) CreateHunt(
 	// Set the collection ID already on the hunt request - all flows
 	// from this hunt will have the same flow id.
 	hunt.StartRequest.FlowId = utils.CreateFlowIdFromHuntId(hunt.HuntId)
-	hunt.StartRequest.CompiledCollectorArgs = append(
-		hunt.StartRequest.CompiledCollectorArgs, compiled...)
+	hunt.StartRequest.CompiledCollectorArgs = compiled
 	hunt.StartRequest.Creator = hunt.Creator
 
 	// We allow our caller to determine if hunts are created in
@@ -350,6 +392,18 @@ func (self *HuntDispatcher) CreateHunt(
 		hunt.StartTime = hunt.CreateTime
 	}
 
+	err = self.Store.SetHunt(ctx, hunt)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"While writing hunt %v: %w", hunt.HuntId, err)
+	}
+
+	_, err = self.Store.FlushIndex(ctx)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"While flushing hunt index for %v: %w", hunt.HuntId, err)
+	}
+
 	row := ordereddict.NewDict().
 		Set("Timestamp", utils.GetTime().Now().UTC().Unix()).
 		Set("Hunt", hunt)
@@ -360,21 +414,35 @@ func (self *HuntDispatcher) CreateHunt(
 	}
 
 	err = journal.PushRowsToArtifact(ctx, config_obj,
-		[]*ordereddict.Dict{row}, "System.Hunt.Creation",
-		"server", hunt.HuntId)
+		[]*ordereddict.Dict{row},
+		artifacts.HUNT_CREATION.
+			WithSuperUser().
+			WithFrom(hunt.Creator))
 	if err != nil {
 		return nil, err
 	}
 
-	err = self.Store.SetHunt(ctx, hunt)
-	if err != nil {
-		return nil, err
+	// Notify minions if the hunt is already active as they will need
+	// to participate clients in it immediately.
+	if hunt.State == api_proto.Hunt_RUNNING {
+		err = journal.PushRowsToArtifact(ctx, self.config_obj,
+			[]*ordereddict.Dict{
+				ordereddict.NewDict().
+					Set("HuntId", hunt.HuntId).
+					Set("Hunt", hunt).
+					Set("TriggerParticipation", true),
+			},
+			artifacts.HUNT_UPDATE.
+				WithSuperUser().WithFrom(hunt.Creator))
 	}
 
-	// Trigger a refresh of the hunt dispatcher. This guarantees that
-	// fresh data will be read in subsequent ListHunt() calls and the
-	// GUI will show the new hunt immediately.
-	return hunt, self.Store.FlushIndex(ctx)
+	return hunt, nil
+}
+
+func (self *HuntDispatcher) WriteProfile(
+	ctx context.Context, scope vfilter.Scope,
+	output_chan chan vfilter.Row) {
+	self.Store.WriteProfile(ctx, scope, output_chan)
 }
 
 func (self *HuntDispatcher) StartRefresh(
@@ -382,29 +450,42 @@ func (self *HuntDispatcher) StartRefresh(
 	wg *sync.WaitGroup,
 	config_obj *config_proto.Config) error {
 
-	err := self.Store.Refresh(ctx, config_obj)
-	if err != nil {
-		return err
+	// On the client we register a dummy dispatcher since
+	// there is nothing to sync from.
+	if config_obj.Datastore == nil {
+		return nil
 	}
+
+	// Initialize the storage manager from the index if possible. Done
+	// inline to avoid races with startup.
+	logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+	n, err := self.Store.LoadHuntsFromIndex(ctx, config_obj)
+	if err != nil && self.I_am_master {
+		logger.Info("<green>Hunt dispatchers</> Missing initial hunt index - will rebuild.")
+	}
+	self.Debug("StartRefresh: LoadHuntsFromIndex %v (%v)", n, err)
 
 	// flush the hunts periodically
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 
-		refresh := int64(60)
-		if config_obj.Defaults != nil &&
-			config_obj.Defaults.HuntDispatcherRefreshSec > 0 {
-			refresh = config_obj.Defaults.HuntDispatcherRefreshSec
+		// This could take a long time for startup but we don't have a
+		// choice.
+		if err != nil || n == 0 {
+			stats, err := self.Store.LoadHuntsFromDatastore(ctx, config_obj, FORCE_REFRESH)
+			if err != nil {
+				return
+			}
+			self.Debug("StartRefresh: LoadHuntsFromDatastore %v (%v)",
+				json.MustMarshalString(stats), err)
+
+			// Flush the index immediately
+			self.Store.FlushIndex(ctx)
 		}
 
-		// On the client we register a dummy dispatcher since
-		// there is nothing to sync from.
-		if config_obj.Datastore == nil {
-			return
-		}
+		refresh := HuntDispatcherRefresh(config_obj)
 
-		logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
 		logger.Info("<green>Starting</> Hunt Dispatcher Service for %v.",
 			services.GetOrgName(config_obj))
 
@@ -419,9 +500,9 @@ func (self *HuntDispatcher) StartRefresh(
 				self.Close(ctx)
 				return
 
-			case <-time.After(utils.Jitter(time.Duration(refresh) * time.Second)):
+			case <-time.After(utils.Jitter(refresh)):
 				// Re-read the hunts from the data store.
-				err := self.Refresh(ctx, config_obj)
+				err := self.Refresh(ctx, config_obj, FORCE_REFRESH)
 				if err != nil {
 					logger.Error("Unable to sync hunts: %v", err)
 				}
@@ -430,7 +511,7 @@ func (self *HuntDispatcher) StartRefresh(
 	}()
 
 	return journal.WatchQueueWithCB(ctx, config_obj, wg,
-		"Server.Internal.HuntUpdate", "HuntDispatcher",
+		artifacts.HUNT_UPDATE, "HuntDispatcher",
 		self.ProcessUpdate)
 }
 
@@ -449,6 +530,14 @@ func NewHuntDispatcher(
 	config_obj *config_proto.Config) (services.IHuntDispatcher, error) {
 
 	res := MakeHuntDispatcher(config_obj)
+
+	debug.RegisterProfileWriter(debug.ProfileWriterInfo{
+		Name:          "Hunt Dispatcher " + utils.GetOrgId(config_obj),
+		Description:   "The hunt dispatcher maintain hunt information.",
+		ProfileWriter: res.WriteProfile,
+		Categories:    []string{"Org", services.GetOrgName(config_obj), "Services"},
+	})
+
 	return res, res.StartRefresh(ctx, wg, config_obj)
 }
 
@@ -474,6 +563,16 @@ func GetNewHuntId() string {
 	result := base32.HexEncoding.EncodeToString(buf)[:13]
 
 	return constants.HUNT_PREFIX + result
+}
+
+func HuntDispatcherRefresh(config_obj *config_proto.Config) time.Duration {
+	if config_obj.Defaults != nil &&
+		config_obj.Defaults.HuntDispatcherRefreshSec > 0 {
+		return time.Duration(config_obj.Defaults.HuntDispatcherRefreshSec) * time.Second
+	}
+
+	// By default refresh every 10 minutes
+	return 10 * time.Minute
 }
 
 func init() {

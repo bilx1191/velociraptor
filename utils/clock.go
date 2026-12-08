@@ -105,6 +105,8 @@ func (self *MockClock) Sleep(d time.Duration) {
 	self.mu.Lock()
 	defer self.mu.Unlock()
 
+	// Add a real sleep because otherwise we will be racing too fast.
+	time.Sleep(d)
 	self.mockNow = self.mockNow.Add(d)
 }
 
@@ -140,7 +142,7 @@ var (
 	JitterPercent = uint32(10)
 )
 
-// Add 10%  of jitter to ensure things dont synchronize
+// Add 10%  of jitter to ensure things don't synchronize
 func Jitter(in time.Duration) time.Duration {
 	buf := make([]byte, 4)
 	_, _ = rand.Read(buf)

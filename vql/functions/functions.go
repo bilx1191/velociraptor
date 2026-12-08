@@ -23,6 +23,7 @@ import (
 	"encoding/ascii85"
 	"encoding/base64"
 	"encoding/binary"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -47,7 +48,7 @@ func (self _Base64Decode) Call(
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("base64decode", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "base64decode", args)()
 
 	arg := &_Base64DecodeArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -65,8 +66,9 @@ func (self _Base64Decode) Call(
 
 func (self _Base64Decode) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "base64decode",
-		ArgType: type_map.AddType(scope, &_Base64DecodeArgs{}),
+		Name:     "base64decode",
+		ArgType:  type_map.AddType(scope, &_Base64DecodeArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -77,7 +79,7 @@ func (self _Base85Decode) Call(
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("base85decode", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "base85decode", args)()
 
 	arg := &_Base64DecodeArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -97,8 +99,9 @@ func (self _Base85Decode) Call(
 
 func (self _Base85Decode) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "base85decode",
-		ArgType: type_map.AddType(scope, &_Base64DecodeArgs{}),
+		Name:     "base85decode",
+		ArgType:  type_map.AddType(scope, &_Base64DecodeArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -112,7 +115,7 @@ func (self _Base64Encode) Call(
 	ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
-	defer vql_subsystem.RegisterMonitor("base64encode", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "base64encode", args)()
 
 	arg := &_Base64EncodeArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -128,8 +131,9 @@ func (self _Base64Encode) Call(
 
 func (self _Base64Encode) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "base64encode",
-		ArgType: type_map.AddType(scope, &_Base64EncodeArgs{}),
+		Name:     "base64encode",
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		ArgType:  type_map.AddType(scope, &_Base64EncodeArgs{}),
 	}
 }
 
@@ -143,7 +147,7 @@ func (self _ToLower) Call(
 	ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
-	defer vql_subsystem.RegisterMonitor("lowcase", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "lowcase", args)()
 	arg := &_ToLowerArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
 	if err != nil {
@@ -156,9 +160,10 @@ func (self _ToLower) Call(
 
 func (self _ToLower) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "lowcase",
-		Doc:     "Returns the lowercase version of a string.",
-		ArgType: type_map.AddType(scope, &_ToLowerArgs{}),
+		Name:     "lowcase",
+		Doc:      "Returns the lowercase version of a string.",
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		ArgType:  type_map.AddType(scope, &_ToLowerArgs{}),
 	}
 }
 
@@ -168,7 +173,7 @@ func (self _ToUpper) Call(
 	ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
-	defer vql_subsystem.RegisterMonitor("upcase", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "upcase", args)()
 	arg := &_ToLowerArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
 	if err != nil {
@@ -181,9 +186,10 @@ func (self _ToUpper) Call(
 
 func (self _ToUpper) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "upcase",
-		Doc:     "Returns the uppercase version of a string.",
-		ArgType: type_map.AddType(scope, &_ToLowerArgs{}),
+		Name:     "upcase",
+		Doc:      "Returns the uppercase version of a string.",
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		ArgType:  type_map.AddType(scope, &_ToLowerArgs{}),
 	}
 }
 
@@ -197,7 +203,7 @@ func (self _ToInt) Call(
 	ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
-	defer vql_subsystem.RegisterMonitor("atoi", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "atoi", args)()
 
 	arg := &_ToIntArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -219,9 +225,10 @@ func (self _ToInt) Call(
 
 func (self _ToInt) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "atoi",
-		Doc:     "Convert a string to an int.",
-		ArgType: type_map.AddType(scope, &_ToIntArgs{}),
+		Name:     "atoi",
+		Doc:      "Convert a string to an int.",
+		ArgType:  type_map.AddType(scope, &_ToIntArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -232,7 +239,7 @@ func (self _ParseFloat) Call(
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("parse_float", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "parse_float", args)()
 
 	arg := &_ToIntArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -266,10 +273,15 @@ func (self _ParseFloat) Call(
 
 func (self _ParseFloat) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "parse_float",
-		Doc:     "Convert a string to a float.",
-		ArgType: type_map.AddType(scope, &_ToIntArgs{}),
+		Name:     "parse_float",
+		Doc:      "Convert a string to a float.",
+		ArgType:  type_map.AddType(scope, &_ToIntArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
+}
+
+type _NowArgs struct {
+	NS bool `vfilter:"optional,field=ns,doc=Return the time in ns"`
 }
 
 type _Now struct{}
@@ -278,13 +290,27 @@ func (self _Now) Call(
 	ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
+
+	arg := &_NowArgs{}
+	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
+	if err != nil {
+		scope.Log("now: %s", err.Error())
+		return vfilter.Null{}
+	}
+
+	if arg.NS {
+		return time.Now().UnixNano()
+	}
 	return time.Now().Unix()
 }
 
 func (self _Now) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name: "now",
-		Doc:  "Returns current time in seconds since epoch.",
+		Name:     "now",
+		Doc:      "Returns current time in seconds since epoch.",
+		ArgType:  type_map.AddType(scope, &_NowArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
+		Version:  2,
 	}
 }
 
@@ -294,7 +320,7 @@ func (self _UTF16) Call(
 	ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
-	defer vql_subsystem.RegisterMonitor("utf16", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "utf16", args)()
 
 	arg := &_Base64DecodeArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -304,7 +330,9 @@ func (self _UTF16) Call(
 	}
 
 	ints := make([]uint16, len(arg.String)/2)
-	if err := binary.Read(bytes.NewReader([]byte(arg.String)), binary.LittleEndian, &ints); err != nil {
+	err = binary.Read(bytes.NewReader([]byte(arg.String)),
+		binary.LittleEndian, &ints)
+	if err != nil && err != io.EOF {
 		scope.Log("utf16: %s", err.Error())
 		return vfilter.Null{}
 	}
@@ -314,9 +342,10 @@ func (self _UTF16) Call(
 
 func (self _UTF16) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "utf16",
-		Doc:     "Parse input from utf16.",
-		ArgType: type_map.AddType(scope, &_Base64DecodeArgs{}),
+		Name:     "utf16",
+		Doc:      "Parse input from utf16.",
+		ArgType:  type_map.AddType(scope, &_Base64DecodeArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -326,7 +355,7 @@ func (self _UTF16Encode) Call(
 	ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
-	defer vql_subsystem.RegisterMonitor("utf16_encode", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "utf16_encode", args)()
 
 	arg := &_Base64EncodeArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -348,9 +377,10 @@ func (self _UTF16Encode) Call(
 
 func (self _UTF16Encode) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "utf16_encode",
-		Doc:     "Encode a string to utf16 bytes.",
-		ArgType: type_map.AddType(scope, &_Base64DecodeArgs{}),
+		Name:     "utf16_encode",
+		Doc:      "Encode a string to utf16 bytes.",
+		ArgType:  type_map.AddType(scope, &_Base64DecodeArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -365,9 +395,10 @@ type _GetFunction struct{}
 
 func (self _GetFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "get",
-		Doc:     "Gets the member field from item.",
-		ArgType: type_map.AddType(scope, _GetFunctionArgs{}),
+		Name:     "get",
+		Doc:      "Gets the member field from item.",
+		ArgType:  type_map.AddType(scope, _GetFunctionArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -375,7 +406,7 @@ func (self _GetFunction) Call(
 	ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
-	defer vql_subsystem.RegisterMonitor("get", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "get", args)()
 
 	arg := &_GetFunctionArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -433,9 +464,10 @@ type _SetFunction struct{}
 
 func (self _SetFunction) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "set",
-		Doc:     "Sets the member field of the item. If item is omitted sets the scope.",
-		ArgType: type_map.AddType(scope, _SetFunctionArgs{}),
+		Name:     "set",
+		Doc:      "Sets the member field of the item. If item is omitted sets the scope.",
+		ArgType:  type_map.AddType(scope, _SetFunctionArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 
@@ -443,7 +475,7 @@ func (self _SetFunction) Call(
 	ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
-	defer vql_subsystem.RegisterMonitor("set", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "set", args)()
 
 	arg := &_SetFunctionArgs{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -465,7 +497,9 @@ func (self _SetFunction) Call(
 
 	case ordereddict.Dict:
 		t.Set(arg.Field, arg.Value)
-		return t
+		res := ordereddict.NewDict()
+		res.MergeFrom(&t)
+		return res
 
 	case map[string]interface{}:
 		t[arg.Field] = arg.Value

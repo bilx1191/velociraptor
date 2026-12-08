@@ -127,8 +127,17 @@ const base_path = ()=>{
     return base_path;
 };
 
-const api_handlers = ()=>{
-    return base_path() + "/api/";
+
+
+// Build the full URL to the API handlers based on the page URL.
+// Example: api_handlers("/v1/foo") -> https://www.example.com/base_path/api/v1/foo
+const api_handlers = url=>{
+    let parsed =  new URL(window.location);
+    parsed.pathname = path.join(base_path(), "api/" , url);
+    parsed.hash = '';
+    parsed.search = '';
+
+    return parsed.href;
 };
 
 const handle_error = err=>{
@@ -166,17 +175,12 @@ const handle_error = err=>{
 
 const get_headers = ()=>{
     let org_id = window.globals.OrgId;
-    if (org_id.substring(0,2) === "\{\{") {
+    if (org_id.substring(0,2) === "{{") {
         org_id = "";
     }
 
     let headers = {
         "Grpc-Metadata-OrgId": org_id || "root",
-    };
-
-    let csrf = window.CsrfToken;
-    if (csrf.substring(0,2) !== "\{\{") {
-        headers["X-CSRF-Token"] = csrf;
     };
 
     return headers;
@@ -186,16 +190,11 @@ const get_headers = ()=>{
 const get = function(url, params, cancel_token) {
     return axios({
         method: 'get',
-        url: api_handlers() + url,
+        url: api_handlers(url),
         params: params,
         headers: get_headers(),
         cancelToken: cancel_token,
     }).then(response=>{
-        // Update the csrf token.
-        let token = response.headers["x-csrf-token"];
-        if (token && token.length > 0) {
-            window.CsrfToken = token;
-        }
         return response;
     }).catch(handle_error);
 };
@@ -204,7 +203,7 @@ const get_blob = function(url, params, cancel_token) {
     return axios({
         responseType: 'blob',
         method: 'get',
-        url: api_handlers() + url,
+        url: api_handlers(url),
         params: params,
         paramsSerializer: params => {
             return qs.stringify(params, {indices: false});
@@ -242,16 +241,11 @@ const get_blob = function(url, params, cancel_token) {
 const post = function(url, params, cancel_token) {
     return axios({
         method: 'post',
-        url: api_handlers() + url,
+        url: api_handlers(url),
         data: params,
         cancelToken: cancel_token,
         headers: get_headers(),
     }).then(response=>{
-        // Update the csrf token.
-        let token = response.headers["x-csrf-token"];
-        if (token && token.length > 0) {
-            window.CsrfToken = token;
-        }
         return response;
     }).catch(handle_error);
 };
@@ -266,7 +260,7 @@ const upload = function(url, files, params) {
 
     return axios({
         method: 'post',
-        url: api_handlers() + url,
+        url: api_handlers(url),
         data: fd,
         headers: get_headers(),
     }).catch(handle_error);
@@ -283,11 +277,16 @@ const api_regex = new RegExp("^/(api|app|notebooks|downloads|hunts|clients|auth)
 
 // Only recognize some urls as a valid internal link.
 const internal_links = url_path=>{
-    // If the use starts with the base path, then strip it before we
+    // If the url starts with the base path, then strip it before we
     // do the check.
     let base = base_path();
     if (url_path.startsWith(base)) {
         url_path = url_path.slice(base.length);
+
+        // The URL must be absolute and rooted at /
+        if (!url_path.startsWith("/")) {
+            url_path = "/" + url_path;
+        }
     }
     return api_regex.test(url_path);
 };
@@ -295,7 +294,7 @@ const internal_links = url_path=>{
 // Prepare a suitable href link for <a>
 // This function accepts a number of options:
 
-// - internal: This option means the link is an internl link to
+// - internal: This option means the link is an internal link to
 //   another part of the SPA. The function will update the path and
 //   host parts of the URL to point at the current page. This is
 //   useful because the caller does not need to know where the
@@ -306,7 +305,23 @@ const internal_links = url_path=>{
 // The org id is automatically added if needed to ensure the URLs
 // refer to the correct org.
 const href = function(url, params, options) {
+    if (_.isEmpty(url)) {
+        return window.location;
+    }
+
     let parsed = parse_url(url);
+
+    // Only support http and https schemes.
+    switch(parsed.protocol) {
+    case "":
+    case "http:":
+    case "https:":
+        break;
+
+        // Unsupported protocols.
+    default:
+        return "#";
+    }
 
     // The params form the query string (after ? and before #)
     params = Object.assign(parsed.params, params || {});
@@ -338,16 +353,11 @@ const href = function(url, params, options) {
 const delete_req = function(url, params, cancel_token) {
     return axios({
         method: 'delete',
-        url: api_handlers() + url,
+        url: api_handlers(url),
         params: params,
         cancelToken: cancel_token,
         headers: get_headers(),
     }).then(response=>{
-        // Update the csrf token.
-        let token = response.headers["x-csrf-token"];
-        if (token && token.length > 0) {
-            window.CsrfToken = token;
-        }
         return response;
     }).catch(handle_error);
 };

@@ -37,7 +37,7 @@ func (self *Entropy) Call(ctx context.Context,
 	scope vfilter.Scope,
 	args *ordereddict.Dict) vfilter.Any {
 
-	defer vql_subsystem.RegisterMonitor("entropy", args)()
+	defer vql_subsystem.RegisterMonitor(ctx, "entropy", args)()
 
 	arg := &entropy_args{}
 	err := arg_parser.ExtractArgsWithContext(ctx, scope, args, arg)
@@ -68,9 +68,10 @@ func shannon(value string) (bits float64) {
 
 func (self Entropy) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.FunctionInfo {
 	return &vfilter.FunctionInfo{
-		Name:    "entropy",
-		Doc:     "Perform shannon entropy calculation on the input",
-		ArgType: type_map.AddType(scope, &entropy_args{}),
+		Name:     "entropy",
+		Doc:      "Perform shannon entropy calculation on the input",
+		ArgType:  type_map.AddType(scope, &entropy_args{}),
+		Metadata: vql_subsystem.VQLMetadata().Build(),
 	}
 }
 

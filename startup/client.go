@@ -11,6 +11,9 @@ import (
 	"www.velocidex.com/golang/velociraptor/services/encrypted_logs"
 	"www.velocidex.com/golang/velociraptor/services/orgs"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
+	"www.velocidex.com/golang/velociraptor/vql/debug"
+	"www.velocidex.com/golang/velociraptor/vql/networking"
+	"www.velocidex.com/golang/velociraptor/vql/parsers/journald"
 )
 
 // StartClientServices starts the various services needed by the
@@ -40,28 +43,44 @@ func StartClientServices(
 
 	vql_subsystem.InstallUnimplemented(scope)
 
+	// Maybe add various debug plugins if we are in debug mode.
+	debug.AddDebugPlugins(config_obj)
+
+	// Start the journald watcher service if needed.
+	journald.StartGlobalJournaldService(ctx, config_obj)
+
 	// Start encrypted logs service if possible
 	err = encrypted_logs.StartEncryptedLog(sm.Ctx, sm.Wg, sm.Config)
 	if err != nil {
-		return sm, err
+		sm.Close()
+		return nil, err
+	}
+
+	err = networking.MaybeInstallDNSCache(sm.Ctx, sm.Wg, sm.Config)
+	if err != nil {
+		sm.Close()
+		return nil, err
 	}
 
 	// Start the nanny first so we are covered from here on.
 	err = sm.Start(executor.StartNannyService)
 	if err != nil {
-		return sm, err
+		sm.Close()
+		return nil, err
 	}
 
 	// Start throttling service
 	err = sm.Start(throttler.StartStatsCollectorService)
 	if err != nil {
-		return sm, err
+		sm.Close()
+		return nil, err
 	}
 
 	_, err = orgs.NewOrgManager(sm.Ctx, sm.Wg, sm.Config)
 	if err != nil {
-		return sm, err
+		sm.Close()
+		return nil, err
 	}
 
-	return sm, err
+	return sm, nil
 }

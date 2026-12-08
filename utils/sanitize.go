@@ -1,8 +1,12 @@
 package utils
 
 import (
+	"fmt"
+	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	errors "github.com/go-errors/errors"
 )
 
 // These functions are used to sanitize a path component for storage
@@ -59,7 +63,7 @@ func SanitizeString(component string) string {
 	// Windows can not have a trailing "." instead swallowing it
 	// completely.
 	if component[length-1] == '.' {
-		return component[:length-1] + "%2E"
+		return SanitizeString(component[:length-1]) + "%2E"
 	}
 
 	// Prevent components from creating names for files that are
@@ -133,7 +137,7 @@ func SanitizeStringForZip(component string) string {
 		}
 
 		switch char {
-		case '?', '*', ':', '|', '<', '>', '%', '/', '\\':
+		case '?', '"', '*', ':', '|', '<', '>', '%', '/', '\\':
 			escape(char)
 
 		default:
@@ -188,7 +192,7 @@ func UnsanitizeComponent(component string) string {
 		}
 
 		if component[i] == '%' {
-			// A % escape sequece (eg %0d)
+			// A % escape sequence (e.g. %0d)
 			if i+2 < len(component) {
 				result[j] = unhex(component[i+1])<<4 | unhex(component[i+2])
 				i += 3
@@ -215,7 +219,7 @@ func UnsanitizeComponentForZip(component string) string {
 		}
 
 		if component[i] == '%' {
-			// A % escape sequece (eg %0d)
+			// A % escape sequence (e.g. %0d)
 			if i+2 < len(component) {
 				result[j] = unhex(component[i+1])<<4 | unhex(component[i+2])
 				i += 3
@@ -231,4 +235,46 @@ func UnsanitizeComponentForZip(component string) string {
 			j++
 		}
 	}
+}
+
+var (
+	artifactNameRegex = regexp.MustCompile("^[a-zA-Z0-9_. -]+$")
+	// In v0.77.3 a very restrictive check broke a bunch of artifacts.
+	//artifactNameRegex      = regexp.MustCompile("^[a-zA-Z0-9_.]+$")
+	artifactComponentRegex = regexp.MustCompile("^[0-9]")
+)
+
+func ValidateArtifactNameAndSource(name string) error {
+	parts := strings.Split(name, "/")
+	err := ValidateArtifactName(parts[0])
+	if err != nil {
+		return err
+	}
+
+	if len(parts) == 1 {
+		return nil
+	}
+
+	if len(parts) == 2 {
+		return ValidateArtifactName(parts[1])
+	}
+
+	return errors.New("Artifact name can only have one source")
+}
+
+func ValidateArtifactName(name string) error {
+	if !artifactNameRegex.MatchString(name) {
+		return fmt.Errorf(
+			"Invalid artifact name `%v`. Can only contain characters in this set [a-zA-Z0-9_. -]", name)
+	}
+
+	for _, part := range strings.Split(name, ".") {
+		if artifactComponentRegex.MatchString(part) {
+			return fmt.Errorf(
+				"Invalid artifact name `%v`. Name parts can not start with a number'",
+				name)
+		}
+	}
+
+	return nil
 }

@@ -11,6 +11,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
 )
@@ -30,7 +31,7 @@ func (self *ClientInfoManager) DeleteClient(
 
 	if really_do_it {
 		err := self.clearIndexer(ctx, client_id, principal)
-		if err != nil {
+		if err != nil && progress != nil {
 			progress <- services.DeleteFlowResponse{
 				Error: fmt.Sprintf("client_delete: clearIndexer: %v", err),
 			}
@@ -55,18 +56,20 @@ func (self *ClientInfoManager) DeleteClient(
 				}
 			}
 
-			select {
-			case <-ctx.Done():
-				return nil
+			if progress != nil {
+				select {
+				case <-ctx.Done():
+					return nil
 
-			case progress <- item:
+				case progress <- item:
+				}
 			}
 
 			return nil
 		})
 
 	// Delete the filestore files.
-	api.Walk(file_store_factory,
+	err = api.Walk(file_store_factory,
 		client_path_manager.Path().AsFilestorePath(),
 		func(filename api.FSPathSpec, info os.FileInfo) error {
 			item := services.DeleteFlowResponse{
@@ -83,22 +86,27 @@ func (self *ClientInfoManager) DeleteClient(
 				}
 			}
 
-			select {
-			case <-ctx.Done():
-				return nil
+			if progress != nil {
+				select {
+				case <-ctx.Done():
+					return nil
 
-			case progress <- item:
+				case progress <- item:
+				}
 			}
 
 			return nil
 		})
+	if err != nil {
+		return err
+	}
 
 	// Remove the empty directories
-	datastore.Walk(self.config_obj, db, client_path_manager.Path(),
+	err = datastore.Walk(self.config_obj, db, client_path_manager.Path(),
 		datastore.WalkWithDirectories,
 		func(filename api.DSPathSpec) error {
 			err := db.DeleteSubject(self.config_obj, filename)
-			if err != nil {
+			if err != nil && progress != nil {
 				progress <- services.DeleteFlowResponse{
 					Type: "DeleteDirectory",
 					Data: ordereddict.NewDict().
@@ -109,12 +117,14 @@ func (self *ClientInfoManager) DeleteClient(
 			}
 			return nil
 		})
+	if err != nil {
+		return err
+	}
 
 	// Delete the actual client record.
 	if really_do_it {
-		utils.DlvBreak()
 		err = self.reallyDeleteClient(ctx, client_id, principal)
-		if err != nil {
+		if err != nil && progress != nil {
 			progress <- services.DeleteFlowResponse{
 				Error: fmt.Sprintf("client_delete: reallyDeleteClient %s", err),
 			}
@@ -124,7 +134,7 @@ func (self *ClientInfoManager) DeleteClient(
 		err = db.DeleteSubject(
 			self.config_obj,
 			paths.NewClientPathManager(client_id).Path().SetDir())
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err != nil && !errors.Is(err, os.ErrNotExist) && progress != nil {
 			progress <- services.DeleteFlowResponse{
 				Error: fmt.Sprintf("client_delete: reallyDeleteClient %s", err),
 			}
@@ -137,7 +147,7 @@ func (self *ClientInfoManager) DeleteClient(
 	if err == nil {
 		err = notifier.NotifyListener(ctx,
 			self.config_obj, client_id, "DeleteClient")
-		if err != nil {
+		if err != nil && progress != nil {
 			progress <- services.DeleteFlowResponse{
 				Error: fmt.Sprintf("client_delete: reallyDeleteClient %s", err),
 			}
@@ -209,18 +219,22 @@ func (self *ClientInfoManager) reallyDeleteClient(ctx context.Context,
 		return err
 	}
 
-	services.LogAudit(ctx,
+	err = services.LogAudit(ctx,
 		self.config_obj, principal, "client_delete",
 		ordereddict.NewDict().
 			Set("client_id", client_id).
 			Set("org_id", self.config_obj.OrgId))
+	if err != nil {
+		return err
+	}
 
 	err = journal.PushRowsToArtifact(ctx, self.config_obj,
 		[]*ordereddict.Dict{ordereddict.NewDict().
 			Set("ClientId", client_id).
 			Set("OrgId", self.config_obj.OrgId).
 			Set("Principal", principal)},
-		"Server.Internal.ClientDelete", "server", "")
+		artifacts.CLIENT_DELETE_QUEUE.
+			WithSuperUser().WithFrom(principal))
 
 	if err != nil {
 		return err
@@ -253,5 +267,6 @@ func (self *ClientInfoManager) reallyDeleteClient(ctx context.Context,
 			Set("ClientId", client_id).
 			Set("OrgId", self.config_obj.OrgId).
 			Set("Principal", principal)},
-		"Server.Internal.ClientDelete", "server", "")
+		artifacts.CLIENT_DELETE_QUEUE.
+			WithSuperUser().WithFrom(principal))
 }

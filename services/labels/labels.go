@@ -4,14 +4,17 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Velocidex/ordereddict"
 	"github.com/Velocidex/ttlcache/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	actions_proto "www.velocidex.com/golang/velociraptor/actions/proto"
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
 	"www.velocidex.com/golang/velociraptor/logging"
+	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/utils"
 )
@@ -86,20 +89,21 @@ func (self *Labeler) getRecord(
 		return cached_any.(*CachedLabels), nil
 	}
 
-	client_info_manager, err := services.GetClientInfoManager(config_obj)
+	cached_any, err = services.GetClientInfoItem(ctx, config_obj, client_id,
+		func(client_info *actions_proto.ClientInfo) (interface{}, error) {
+			return &CachedLabels{record: &api_proto.ClientLabels{
+				Timestamp: client_info.LabelsTimestamp,
+				Label:     utils.CopySlice(client_info.Labels),
+			}}, nil
+		})
 	if err != nil {
 		return nil, err
 	}
 
-	client_info, err := client_info_manager.Get(ctx, client_id)
-	if err != nil {
-		return nil, err
+	cached, ok := cached_any.(*CachedLabels)
+	if !ok {
+		return nil, utils.InvalidArgError
 	}
-
-	cached := &CachedLabels{record: &api_proto.ClientLabels{
-		Timestamp: client_info.LabelsTimestamp,
-		Label:     client_info.Labels,
-	}}
 
 	cached.lower_labels = nil
 	for _, label := range cached.record.Label {
@@ -108,9 +112,7 @@ func (self *Labeler) getRecord(
 	}
 
 	// Now set back to the lru with lock
-	self.lru.Set(client_id, cached)
-
-	return cached, nil
+	return cached, self.lru.Set(client_id, cached)
 }
 
 func (self *Labeler) LastLabelTimestamp(
@@ -170,7 +172,8 @@ func (self *Labeler) notifyClient(
 			Set("client_id", client_id).
 			Set("Operation", operation).
 			Set("Label", new_label),
-		"Server.Internal.Label")
+		artifacts.LABEL_QUEUE.
+			WithSuperUser().WithFrom("Labeler"))
 	return nil
 }
 
@@ -187,10 +190,15 @@ func (self *Labeler) SetClientLabel(
 		return err
 	}
 
+	err = client_info_manager.ValidateClientId(client_id, !services.SERVER_OK)
+	if err != nil {
+		return err
+	}
+
 	err = client_info_manager.Modify(ctx, client_id,
 		func(client_info *services.ClientInfo) (*services.ClientInfo, error) {
 			if client_info == nil {
-				client_info = &services.ClientInfo{}
+				client_info = &services.ClientInfo{ClientInfo: &actions_proto.ClientInfo{}}
 				client_info.ClientId = client_id
 			}
 
@@ -215,7 +223,7 @@ func (self *Labeler) SetClientLabel(
 
 	// Remove the record from the LRU - we will retrieve it from the
 	// client info manager later.
-	self.lru.Remove(client_id)
+	_ = self.lru.Remove(client_id)
 
 	// Notify any clients that labels are added.
 	err = self.notifyClient(ctx, config_obj, client_id, new_label, "Add")
@@ -247,7 +255,7 @@ func (self *Labeler) RemoveClientLabel(
 	err = client_info_manager.Modify(ctx, client_id,
 		func(client_info *services.ClientInfo) (*services.ClientInfo, error) {
 			if client_info == nil {
-				client_info = &services.ClientInfo{}
+				client_info = &services.ClientInfo{ClientInfo: &actions_proto.ClientInfo{}}
 				client_info.ClientId = client_id
 			}
 
@@ -277,7 +285,7 @@ func (self *Labeler) RemoveClientLabel(
 
 	// Remove the record from the LRU - we will retrieve it from the
 	// client info manager later.
-	self.lru.Remove(client_id)
+	_ = self.lru.Remove(client_id)
 
 	err = self.notifyClient(ctx, config_obj, client_id, new_label, "Remove")
 	if err != nil {
@@ -320,7 +328,7 @@ func (self *Labeler) ProcessRow(
 
 	client_id, pres := row.GetString("client_id")
 	if pres {
-		self.lru.Remove(client_id)
+		_ = self.lru.Remove(client_id)
 	}
 	return nil
 }
@@ -334,6 +342,7 @@ func (self *Labeler) Start(ctx context.Context,
 	}
 
 	self.lru = ttlcache.NewCache()
+	self.lru.SetTTL(time.Hour)
 	self.lru.SetCacheSizeLimit(int(expected_clients))
 	self.lru.SetNewItemCallback(
 		func(key string, value interface{}) error {
@@ -356,8 +365,7 @@ func (self *Labeler) Start(ctx context.Context,
 		return err
 	}
 
-	events, cancel := journal.Watch(
-		ctx, "Server.Internal.Label", "Labeler")
+	events, cancel := journal.Watch(ctx, artifacts.LABEL_QUEUE, "Labeler")
 
 	wg.Add(1)
 	go func() {
