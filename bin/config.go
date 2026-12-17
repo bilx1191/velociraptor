@@ -19,6 +19,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -430,7 +431,7 @@ func doDumpApiClientConfig() error {
 		}
 
 		fd, err := os.OpenFile(*config_api_client_pkcs12_output,
-			os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+			utils.TRUCATE_FILE_FLAGS, utils.DEFAULT_PERMISSION)
 		if err != nil {
 			return err
 		}
@@ -444,8 +445,10 @@ func doDumpApiClientConfig() error {
 	}
 
 	api_client_config := &config_proto.ApiClientConfig{
-		CaCertificate:    config_obj.Client.CaCertificate,
-		ClientCert:       bundle.Cert,
+		CaCertificate: config_obj.Client.CaCertificate,
+		ClientCert:    bundle.Cert,
+		ClientCertFingerprint: fmt.Sprintf(
+			"%x", sha256.Sum256([]byte(bundle.Cert))),
 		ClientPrivateKey: string(bundle.PrivateKey),
 		Name:             *config_api_client_common_name,
 	}
@@ -469,7 +472,7 @@ func doDumpApiClientConfig() error {
 	}
 
 	fd, err := os.OpenFile(*config_api_client_output,
-		os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+		utils.TRUCATE_FILE_FLAGS, utils.DEFAULT_PERMISSION)
 	if err != nil {
 		return fmt.Errorf("Unable to open output file: %w", err)
 	}

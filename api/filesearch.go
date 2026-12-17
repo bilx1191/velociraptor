@@ -18,6 +18,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/uploads"
 	"www.velocidex.com/golang/velociraptor/utils"
+	"www.velocidex.com/golang/velociraptor/utils/allocs"
 )
 
 var (
@@ -95,13 +96,11 @@ func (self *ApiServer) SearchFile(ctx context.Context,
 	} else {
 		base_offset := offset - BUFSIZE
 
-		// The buffer is too small for the pool buffer - just allocate
-		// it from heap.
-		if base_offset < 0 {
-			buf = make([]byte, offset)
-			base_offset = 0
-
-		} else {
+		// If the buffer is smaller than the pool buffer - just
+		// allocate it from heap.
+		buffer_size := offset - base_offset
+		buf, err = allocs.MakeByteSlice(int(buffer_size), BUFSIZE)
+		if err != nil {
 			// Buffer is large enough so we can use the pool.
 			buf = pool.Get().([]byte)
 			defer pool.Put(buf)
@@ -109,6 +108,9 @@ func (self *ApiServer) SearchFile(ctx context.Context,
 
 		// Offset now reflects the start of the buffer.
 		offset = base_offset
+		if offset < 0 {
+			offset = 0
+		}
 	}
 
 	for {
@@ -209,7 +211,7 @@ func newMatcher(term, search_type string) (matcher, error) {
 		return &regex_matcher{re}, nil
 
 	case "hex":
-		str := strings.Replace(term, " ", "", -1)
+		str := strings.ReplaceAll(term, " ", "")
 
 		hex, err := hex.DecodeString(strings.TrimPrefix(str, "0x"))
 		if err != nil {

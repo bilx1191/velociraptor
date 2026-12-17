@@ -3,12 +3,12 @@ package parsers
 import (
 	"context"
 	"errors"
-	"os"
 
 	"github.com/Velocidex/ordereddict"
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	"www.velocidex.com/golang/velociraptor/accessors"
+	"www.velocidex.com/golang/velociraptor/accessors/file"
 	"www.velocidex.com/golang/velociraptor/acls"
 	utils "www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
@@ -75,10 +75,11 @@ func (self LevelDBPlugin) Call(
 
 func (self LevelDBPlugin) Info(scope vfilter.Scope, type_map *vfilter.TypeMap) *vfilter.PluginInfo {
 	return &vfilter.PluginInfo{
-		Name:     "leveldb",
-		Doc:      "Enumerate all items in a level db database",
-		ArgType:  type_map.AddType(scope, &LevelDBPluginArgs{}),
-		Metadata: vql_subsystem.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
+		Name:    "leveldb",
+		Doc:     "Enumerate all items in a level db database",
+		ArgType: type_map.AddType(scope, &LevelDBPluginArgs{}),
+		Metadata: vql_subsystem.VQLMetadata().
+			Permissions(acls.FILESYSTEM_READ, acls.FILESYSTEM_WRITE).Build(),
 	}
 }
 
@@ -146,8 +147,9 @@ func makeLocalCopy(
 			return "", err
 		}
 
-		out_fd, err := os.OpenFile(utils.Join(tmpdir, f_info.Name()),
-			os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0700)
+		out_fd, err := file.OpenFileForWriting(
+			scope, utils.Join(tmpdir, f_info.Name()),
+			file.TRUCATE_FILE_FLAGS, file.DEFAULT_PERMISSION)
 		if err != nil {
 			in_fd.Close()
 			return "", err

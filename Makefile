@@ -113,13 +113,16 @@ generate:
 	go generate ./api/mock/
 
 check:
-	staticcheck ./...
+	staticcheck -tags "velomain server_vql extras" ./...
 
 check_versions:
 	python3 -X utf8 ./scripts/check_versions.py 3
 
+check_perms:
+	./output/velociraptor-v0.77.5-linux-amd64 perm_check
+
 debug:
-	dlv debug --init ./scripts/dlv.init --wd=. --build-flags="-tags 'velomain server_vql extras'" ./bin/ -- frontend --disable-panic-guard -v --debug
+	direnv deny && dlv debug --init ./scripts/dlv.init --wd=. --build-flags="-tags 'velomain server_vql extras'" ./bin/ -- frontend --disable-panic-guard -v --debug
 
 debug_minion:
 	dlv debug --init ./scripts/dlv.init --wd=. --build-flags="-tags 'velomain server_vql extras'" ./bin/ -- frontend --disable-panic-guard -v --debug --minion --config.frontend-bind-port 8005 --debug_port 6061

@@ -20,7 +20,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
 	"regexp"
 	"strings"
 	"sync"
@@ -220,7 +219,7 @@ func doArtifactCollect() error {
 	scope := manager.BuildScope(services.ScopeBuilder{
 		Config:     config_obj,
 		ACLManager: acl_managers.NullACLManager{},
-		Logger:     log.New(logger, "", 0),
+		Logger:     logger,
 		Env: ordereddict.NewDict().
 			Set("Artifacts", *artifact_command_collect_names).
 			Set("Output", *artifact_command_collect_output).
@@ -462,7 +461,7 @@ func doArtifactCLIHelp(
 	if err != nil {
 		return err
 	}
-	app.UsageForContextWithTemplate(
+	err = app.UsageForContextWithTemplate(
 		parse_context, 2, fmt.Sprintf(`
 usage: {{.App.Name}} [<common flags> ...] -r %v [<artifact params> ...]:
 
@@ -472,6 +471,9 @@ Common Flags:
 {{with .Context.Flags|FlagsToTwoColumns}}{{FormatTwoColumnsWithIndent . 4 2}}{{end}}
 Artifact Parameters:
 `, artifact.Name, artifact.Description))
+	if err != nil {
+		return err
+	}
 
 	for _, param := range artifact.Parameters {
 		desc := strings.TrimSpace(param.Description)

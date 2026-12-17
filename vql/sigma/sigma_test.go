@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"log"
 	"os"
 	"sort"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"github.com/Velocidex/ordereddict"
 	"github.com/stretchr/testify/suite"
 	"www.velocidex.com/golang/velociraptor/json"
+	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
 	"www.velocidex.com/golang/velociraptor/vtesting/assert"
 	"www.velocidex.com/golang/velociraptor/vtesting/goldie"
@@ -719,6 +719,230 @@ detection:
 					Set("Application", `\device\harddiskvolume2\windows\system32\certsrv.exe`),
 			},
 		},
+		{
+			description: "fieldref compares two fields of the event",
+			rule: `
+title: Fieldref
+logsource:
+  product: windows
+  service: application
+
+detection:
+  selection:
+    Foo|fieldref: Bar
+  condition: selection
+`,
+			fieldmappings: ordereddict.NewDict(),
+			rows: []*ordereddict.Dict{
+				// Matches, case insensitive like all string comparisons.
+				ordereddict.NewDict().Set("Foo", "abc").Set("Bar", "ABC").Set("Row", 1),
+				// Different values.
+				ordereddict.NewDict().Set("Foo", "abc").Set("Bar", "abd").Set("Row", 2),
+				// The referenced field is missing.
+				ordereddict.NewDict().Set("Foo", "abc").Set("Row", 3),
+				// The field is missing.
+				ordereddict.NewDict().Set("Bar", "abc").Set("Row", 4),
+				// Both are missing or null.
+				ordereddict.NewDict().Set("Foo", nil).Set("Bar", nil).Set("Row", 5),
+				// Numbers.
+				ordereddict.NewDict().Set("Foo", 5).Set("Bar", 5).Set("Row", 6),
+				ordereddict.NewDict().Set("Foo", 5).Set("Bar", 6).Set("Row", 7),
+				// A wildcard of the referenced value is not interpreted.
+				ordereddict.NewDict().Set("Foo", "abc").Set("Bar", "a*c").Set("Row", 8),
+				ordereddict.NewDict().Set("Foo", "a*c").Set("Bar", "a*c").Set("Row", 9),
+				ordereddict.NewDict().Set("Foo", "abc").Set("Bar", "a?c").Set("Row", 10),
+				// Backslashes are literal.
+				ordereddict.NewDict().Set("Foo", "C:\\Windows\\*").Set("Bar", "C:\\Windows\\*").Set("Row", 11),
+				ordereddict.NewDict().Set("Foo", "C:\\Windows\\a").Set("Bar", "C:\\Windows\\*").Set("Row", 12),
+			},
+		},
+		{
+			description: "fieldref with a nested field and the default mapping",
+			rule: `
+title: Fieldref nested
+logsource:
+  product: windows
+  service: application
+
+detection:
+  selection:
+    Foo.Name|fieldref: Bar.Name
+  condition: selection
+`,
+			fieldmappings: ordereddict.NewDict(),
+			rows: []*ordereddict.Dict{
+				ordereddict.NewDict().
+					Set("Foo", ordereddict.NewDict().Set("Name", "x")).
+					Set("Bar", ordereddict.NewDict().Set("Name", "x")),
+				ordereddict.NewDict().
+					Set("Foo", ordereddict.NewDict().Set("Name", "x")).
+					Set("Bar", ordereddict.NewDict().Set("Name", "y")),
+			},
+		},
+		{
+			description: "fieldref with a field mapping",
+			rule: `
+title: Fieldref mapping
+logsource:
+  product: windows
+  service: application
+
+detection:
+  selection:
+    SubjectUser|fieldref: TargetUser
+  condition: selection
+`,
+			fieldmappings: ordereddict.NewDict().
+				Set("SubjectUser", "x=>x.EventData.SubjectUserName").
+				Set("TargetUser", "x=>x.EventData.TargetUserName"),
+			rows: []*ordereddict.Dict{
+				ordereddict.NewDict().Set("EventData", ordereddict.NewDict().
+					Set("SubjectUserName", "bob").Set("TargetUserName", "BOB")),
+				ordereddict.NewDict().Set("EventData", ordereddict.NewDict().
+					Set("SubjectUserName", "bob").Set("TargetUserName", "alice")),
+			},
+		},
+		{
+			description: "fieldref with contains, startswith, endswith and all",
+			rule: `
+title: Fieldref string comparisons
+logsource:
+  product: windows
+  service: application
+
+detection:
+  contains:
+    Path|fieldref|contains: Name
+  startswith:
+    Path|fieldref|startswith: Dir
+  endswith:
+    Path|fieldref|endswith: Name
+  all_refs:
+    Path|fieldref|contains|all:
+      - Name
+      - Dir
+  condition: contains or startswith or endswith or all_refs
+`,
+			fieldmappings: ordereddict.NewDict(),
+			rows: []*ordereddict.Dict{
+				// contains, startswith and endswith, all
+				ordereddict.NewDict().Set("Path", "C:\\Dir\\Name").Set("Name", "name").Set("Dir", "c:\\dir").Set("Row", 1),
+				// contains only
+				ordereddict.NewDict().Set("Path", "x_Name_y").Set("Name", "Name").Set("Dir", "other").Set("Row", 2),
+				// startswith only
+				ordereddict.NewDict().Set("Path", "Dir_x").Set("Name", "other").Set("Dir", "Dir").Set("Row", 3),
+				// nothing
+				ordereddict.NewDict().Set("Path", "abc").Set("Name", "xyz").Set("Dir", "xyz").Set("Row", 4),
+				// The referenced values are literals
+				ordereddict.NewDict().Set("Path", "abc").Set("Name", "*").Set("Dir", "?").Set("Row", 5),
+			},
+		},
+		{
+			description: "fieldref with a numeric comparison",
+			rule: `
+title: Fieldref numeric
+logsource:
+  product: windows
+  service: application
+
+detection:
+  selection:
+    Foo|fieldref|gt: Bar
+  condition: selection
+`,
+			fieldmappings: ordereddict.NewDict(),
+			rows: []*ordereddict.Dict{
+				ordereddict.NewDict().Set("Foo", 10).Set("Bar", 9),
+				ordereddict.NewDict().Set("Foo", 9).Set("Bar", 10),
+				ordereddict.NewDict().Set("Foo", 10).Set("Bar", 10),
+			},
+		},
+		{
+			description: "fieldref with an unsupported modifier",
+			rule: `
+title: Fieldref unsupported
+logsource:
+  product: windows
+  service: application
+
+detection:
+  selection:
+    Foo|fieldref|re: Bar
+  condition: selection
+`,
+			fieldmappings: ordereddict.NewDict(),
+			rows: []*ordereddict.Dict{
+				ordereddict.NewDict().Set("Foo", "a").Set("Bar", "a"),
+			},
+			log_regex: "modifier re can not be combined with fieldref",
+		},
+		{
+			description: "cased modifier enforces case-sensitive matching",
+			rule: `
+title: Cased Modifier
+logsource:
+  product: windows
+  service: application
+
+detection:
+  exact:
+    User|cased: Admin
+  cmd:
+    CommandLine|contains|cased: -Enc
+  prefix:
+    Path|startswith|cased: /Tmp/Run*
+  condition: exact and cmd and prefix
+`,
+			fieldmappings: ordereddict.NewDict(),
+			rows: []*ordereddict.Dict{
+				// Matches all three with exact casing.
+				ordereddict.NewDict().Set("User", "Admin").Set("CommandLine", "pwsh -Enc AAA").Set("Path", "/Tmp/Runner").Set("Row", 1),
+				// Wrong case on User.
+				ordereddict.NewDict().Set("User", "admin").Set("CommandLine", "pwsh -Enc AAA").Set("Path", "/Tmp/Runner").Set("Row", 2),
+				// Wrong case on CommandLine flag.
+				ordereddict.NewDict().Set("User", "Admin").Set("CommandLine", "pwsh -enc AAA").Set("Path", "/Tmp/Runner").Set("Row", 3),
+				// Wrong case on Path prefix wildcard.
+				ordereddict.NewDict().Set("User", "Admin").Set("CommandLine", "pwsh -Enc AAA").Set("Path", "/tmp/runner").Set("Row", 4),
+			},
+		},
+		{
+			description: "fieldref with cased modifier",
+			rule: `
+title: Fieldref Cased
+logsource:
+  product: windows
+  service: application
+
+detection:
+  selection:
+    Foo|fieldref|cased: Bar
+  condition: selection
+`,
+			fieldmappings: ordereddict.NewDict(),
+			rows: []*ordereddict.Dict{
+				ordereddict.NewDict().Set("Foo", "Admin").Set("Bar", "Admin").Set("Row", 1),
+				ordereddict.NewDict().Set("Foo", "Admin").Set("Bar", "admin").Set("Row", 2),
+			},
+		},
+		{
+			description: "cased with an unsupported modifier",
+			rule: `
+title: Cased unsupported
+logsource:
+  product: windows
+  service: application
+
+detection:
+  selection:
+    Foo|re|cased: "^a$"
+  condition: selection
+`,
+			fieldmappings: ordereddict.NewDict(),
+			rows: []*ordereddict.Dict{
+				ordereddict.NewDict().Set("Foo", "a"),
+			},
+			log_regex: "modifier re can not be combined with cased",
+		},
 	}
 )
 
@@ -743,7 +967,7 @@ func (self *SigmaTestSuite) TestSigmaModifiers() {
 		}
 
 		log_collector := &bytes.Buffer{}
-		scope.SetLogger(log.New(log_collector, "", 0))
+		scope.SetLogger(utils.WriteLogger{Writer: log_collector})
 
 		rows := []types.Row{}
 		args := ordereddict.NewDict().
@@ -1255,7 +1479,7 @@ func (self *SigmaTestSuite) TestSigmaCorrelations() {
 	scope := vql_subsystem.MakeScope().
 		AppendVars(ordereddict.NewDict().Set("ScopeVar", "I'm a scope var:"))
 
-	scope.SetLogger(log.New(os.Stdout, "", 0))
+	scope.SetLogger(utils.WriteLogger{Writer: os.Stderr})
 
 	defer scope.Close()
 
@@ -1269,7 +1493,7 @@ func (self *SigmaTestSuite) TestSigmaCorrelations() {
 		}
 
 		log_collector := &bytes.Buffer{}
-		scope.SetLogger(log.New(log_collector, "", 0))
+		scope.SetLogger(utils.WriteLogger{Writer: log_collector})
 
 		rows := []types.Row{}
 		args := ordereddict.NewDict().

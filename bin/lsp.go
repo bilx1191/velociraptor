@@ -31,6 +31,7 @@ import (
 	"www.velocidex.com/golang/velociraptor/grpc_client"
 	logging "www.velocidex.com/golang/velociraptor/logging"
 	lsp_client "www.velocidex.com/golang/velociraptor/services/lsp/client"
+	"www.velocidex.com/golang/velociraptor/utils"
 )
 
 var (
@@ -134,7 +135,7 @@ func doLSP() error {
 	if *lsp_log_file != "" {
 		var err error
 		log_file, err = os.OpenFile(*lsp_log_file,
-			os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
+			utils.TRUCATE_FILE_FLAGS, utils.DEFAULT_PERMISSION)
 		if err != nil {
 			return err
 		}
@@ -231,7 +232,8 @@ func (self *loggingConn) dump(direction string, p []byte) {
 	fmt.Fprintf(self.log_file, "\n==== wire %v %v (%d/%d bytes) ====\n",
 		direction, time.Now().Format(time.RFC3339Nano),
 		shown, len(p))
-	self.log_file.Write(p[:shown])
+
+	_, _ = self.log_file.Write(p[:shown])
 	// Payloads do not necessarily end with a newline so add one to
 	// keep the end marker on its own line. Parsers should treat the
 	// section contents as payload plus exactly one newline.
