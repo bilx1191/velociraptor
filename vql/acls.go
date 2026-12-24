@@ -12,6 +12,8 @@ const (
 )
 
 type ACLManager interface {
+	// Check access through the ACL manager in the scope.  Returns
+	// true only if the user has *all* the permissions specified.
 	CheckAccess(permission ...acls.ACL_PERMISSION) (bool, error)
 
 	// Extended check with extra args (Used for PUBLISH)
@@ -28,14 +30,10 @@ type PrincipalACLManager interface {
 	GetOriginalPrincipal() string
 }
 
-// Check access through the ACL manager in the scope.  NOTE: This
-// assumes it is not possible for a user to mask the ACL manager in
-// the scope! There is currently no way to create an acl manager type
-// from within VQL so this is a safe assumption - if a user was to
-// override the ACL_MANAGER_VAR with something else this will lock
-// down the entire VQL ACL system and deny all permissions.
+// Check access through the ACL manager in the scope.  Returns nil
+// only if the user has *all* the permissions specified.
 func CheckAccess(scope vfilter.Scope, permissions ...acls.ACL_PERMISSION) error {
-	manager_any, pres := scope.Resolve(ACL_MANAGER_VAR)
+	manager_any, pres := scope.GetContext(ACL_MANAGER_VAR)
 	if !pres {
 		return fmt.Errorf("%w: Permission denied: %v",
 			acls.PermissionDenied, permissions)
@@ -61,7 +59,7 @@ func CheckAccess(scope vfilter.Scope, permissions ...acls.ACL_PERMISSION) error 
 
 // A variant of CheckAccess() that can check access in a different org.
 func CheckAccessInOrg(scope vfilter.Scope, org_id string, permissions ...acls.ACL_PERMISSION) error {
-	manager_any, pres := scope.Resolve(ACL_MANAGER_VAR)
+	manager_any, pres := scope.GetContext(ACL_MANAGER_VAR)
 	if !pres {
 		return fmt.Errorf("Permission denied: %v", permissions)
 	}
@@ -88,7 +86,7 @@ func CheckAccessInOrg(scope vfilter.Scope, org_id string, permissions ...acls.AC
 
 func CheckAccessWithArgs(scope vfilter.Scope, permissions acls.ACL_PERMISSION,
 	args ...string) error {
-	manager_any, pres := scope.Resolve(ACL_MANAGER_VAR)
+	manager_any, pres := scope.GetContext(ACL_MANAGER_VAR)
 	if !pres {
 		return fmt.Errorf("Permission denied: %v", permissions)
 	}
@@ -111,7 +109,11 @@ func CheckAccessWithArgs(scope vfilter.Scope, permissions acls.ACL_PERMISSION,
 
 // Get the principal that is running the query if possible.
 func GetPrincipal(scope vfilter.Scope) string {
-	manager_any, pres := scope.Resolve(ACL_MANAGER_VAR)
+	if scope == nil {
+		return ""
+	}
+
+	manager_any, pres := scope.GetContext(ACL_MANAGER_VAR)
 	if !pres {
 		return ""
 	}
@@ -128,7 +130,7 @@ func GetPrincipal(scope vfilter.Scope) string {
 // is switched by the query() plugin, the original principal is
 // retained and controls further context switching operations.
 func GetOriginalPrincipal(scope vfilter.Scope) string {
-	manager_any, pres := scope.Resolve(ACL_MANAGER_VAR)
+	manager_any, pres := scope.GetContext(ACL_MANAGER_VAR)
 	if !pres {
 		return ""
 	}

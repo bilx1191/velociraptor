@@ -10,7 +10,6 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/Velocidex/ordereddict"
 	"github.com/stretchr/testify/suite"
 	"www.velocidex.com/golang/velociraptor/accessors"
 	"www.velocidex.com/golang/velociraptor/config"
@@ -61,9 +60,9 @@ func (self *AccessorLinuxTestSuite) TestLinuxSymlinks() {
 	err = os.Symlink(tmpdir, filepath.Join(dirname, "sym2"))
 	assert.NoError(self.T(), err)
 
-	scope := vql_subsystem.MakeScope().AppendVars(ordereddict.NewDict().
-		Set(vql_subsystem.ACL_MANAGER_VAR, acl_managers.NullACLManager{}))
-	scope.SetLogger(utils.WriteLogger{Writer: os.Stderr})
+	scope := vql_subsystem.MakeScope()
+	scope.SetContext(vql_subsystem.ACL_MANAGER_VAR, acl_managers.NullACLManager{})
+	scope.SetLogger(utils.NewWriteLogger(os.Stderr))
 
 	root_path := accessors.MustNewLinuxOSPath("")
 	tmp_path := accessors.MustNewLinuxOSPath(tmpdir)

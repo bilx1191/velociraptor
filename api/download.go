@@ -244,7 +244,7 @@ func vfsFileDownloadHandler(
 			var reader_at = utils.MakeReaderAtter(file)
 			var total_size int
 
-			index, err := getIndex(org_config_obj, path_spec)
+			index, err := getIndex(org_config_obj, path_spec, principal)
 
 			// If the file is sparse, we use the sparse reader.
 			if err == nil && request.Padding && len(index.Ranges) > 0 {
@@ -303,7 +303,7 @@ func vfsFileDownloadHandler(
 			// user. If the buffer is smaller than the pool allocate
 			// on the heap but otherwise use the pool.
 			buf, err := allocs.MakeByteSlice(int(request.Length), BUFSIZE)
-			if err != nil {
+			if err != nil || request.Length == 0 {
 				buf = pool.Get().([]byte)
 				defer pool.Put(buf)
 			}
@@ -386,7 +386,7 @@ func checkUserFilestoreAllowed(
 		return utils.PermissionDenied
 	}
 
-	err = file_store_accessor.IsFileAccessible(path_spec)
+	err = file_store_accessor.IsFileAccessible(path_spec, principal)
 	if err != nil {
 		return utils.NotFoundError
 	}
@@ -773,6 +773,8 @@ func downloadTable(
 				return
 			}
 
+			remote_addr := utils.RemoteAddr(r, config_obj.GUI.GetForwardedProxyHeader())
+
 			opts := json.GetJsonOptsForTimezone(request.Timezone)
 			switch request.DownloadFormat {
 			case "csv":
@@ -790,7 +792,7 @@ func downloadTable(
 					org_config_obj, principal, "DownloadTable",
 					ordereddict.NewDict().
 						Set("request", request).
-						Set("remote", r.RemoteAddr))
+						Set("remote", remote_addr))
 				if err != nil {
 					logger := logging.GetLogger(
 						org_config_obj, &logging.FrontendComponent)
@@ -825,7 +827,7 @@ func downloadTable(
 					org_config_obj, principal, "DownloadTable",
 					ordereddict.NewDict().
 						Set("request", request).
-						Set("remote", r.RemoteAddr))
+						Set("remote", remote_addr))
 				if err != nil {
 					logger := logging.GetLogger(org_config_obj, &logging.FrontendComponent)
 					logger.Error("<red>DownloadTable</> %v %v", principal, request)
@@ -878,7 +880,7 @@ func (self *ApiServer) vfsGetBuffer(
 	}
 
 	// Try to get the index if it is there.
-	index, err := getIndex(config_obj, vfs_path)
+	index, err := getIndex(config_obj, vfs_path, principal)
 
 	// If the file is sparse, we use the sparse reader.
 	if err == nil && padding && len(index.Ranges) > 0 {
@@ -901,11 +903,13 @@ func (self *ApiServer) vfsGetBuffer(
 	return result, nil
 }
 
-func getIndex(config_obj *config_proto.Config,
-	vfs_path api.FSPathSpec) (*actions_proto.Index, error) {
+func getIndex(
+	config_obj *config_proto.Config,
+	vfs_path api.FSPathSpec,
+	principal string) (*actions_proto.Index, error) {
 	index := &actions_proto.Index{}
 
-	err := file_store_accessor.IsFileAccessible(vfs_path)
+	err := file_store_accessor.IsFileAccessible(vfs_path, principal)
 	if err != nil {
 		return nil, err
 	}

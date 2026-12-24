@@ -55,7 +55,7 @@ type YaraScanPluginArgs struct {
 	Context         int               `vfilter:"optional,field=context,doc=How many bytes to include around each hit"`
 	Start           uint64            `vfilter:"optional,field=start,doc=The start offset to scan"`
 	End             uint64            `vfilter:"optional,field=end,doc=End scanning at this offset (100mb)"`
-	NumberOfHits    int64             `vfilter:"optional,field=number,doc=Stop after this many hits (1)."`
+	NumberOfHits    int64             `vfilter:"optional,field=number,doc=Stop scanning each file after this many hits across all rules (1)."`
 	Blocksize       uint64            `vfilter:"optional,field=blocksize,doc=Blocksize for scanning (1mb)."`
 	Key             string            `vfilter:"optional,field=key,doc=If set use this key to cache the  yara rules."`
 	Namespace       string            `vfilter:"optional,field=namespace,doc=The Yara namespace to use."`
@@ -83,7 +83,7 @@ func (self YaraScanPlugin) Call(
 			return
 		}
 
-		if arg.NumberOfHits == 0 {
+		if arg.NumberOfHits <= 0 {
 			arg.NumberOfHits = 1
 		}
 
@@ -134,6 +134,7 @@ func (self YaraScanPlugin) Call(
 				return
 			}
 			matcher.filename = filename
+			matcher.hits = 0
 
 			// As an optimization, we try to call yara's ScanFile API
 			// which mmaps the entire file into memory avoiding the
@@ -298,6 +299,9 @@ func (self *scanReporter) scanFileByAccessor(
 			}
 
 			self.scanRange(scan_start, scan_end, f)
+			if self.isDone() {
+				return
+			}
 		}
 	}
 }
@@ -316,19 +320,13 @@ func (self *scanReporter) scanRange(start, end uint64, f accessors.ReadSeekClose
 
 	// base_offset reflects the file offset where we scan.
 	for self.base_offset = start; self.base_offset < end; {
-		// Try to seek to the start offset - if it does not work then
-		// don't worry about it - just start from the beginning. This
-		// is needed for scanning devices which may not advance their
-		// own file pointer when read so we force a seek on each read.
-		_, _ = f.Seek(int64(self.base_offset), 0)
-
 		// Only read up to the end of the range
-		to_read := end - start
+		to_read := end - self.base_offset
 		if to_read > self.blocksize {
 			to_read = self.blocksize
 		}
 
-		n, _ := f.Read(buf[:to_read])
+		n := yaraReadBlock(f, self.base_offset, buf[:to_read])
 		if n == 0 {
 			return
 		}
@@ -369,7 +367,36 @@ func (self *scanReporter) scanRange(start, end uint64, f accessors.ReadSeekClose
 
 		// We count an op as one MB scanned.
 		self.scope.ChargeOp()
+
+		if self.isDone() {
+			return
+		}
 	}
+}
+
+// Fills the buffer with the data at this offset. Some accessors return
+// less data than we asked for (e.g. for compressed files), so keep
+// reading until we have it all. Otherwise we would scan each piece on
+// its own and miss rules that need strings from several pieces. Returns
+// the number of bytes read.
+func yaraReadBlock(
+	f accessors.ReadSeekCloser, offset uint64, buf []byte) int {
+	total := 0
+	for total < len(buf) {
+		// Try to seek to the start offset - if it does not work then
+		// don't worry about it - just start from the beginning. This
+		// is needed for scanning devices which may not advance their
+		// own file pointer when read so we force a seek on each read.
+		_, _ = f.Seek(int64(offset)+int64(total), 0)
+
+		// We can get the last of the data together with an EOF.
+		n, err := f.Read(buf[total:])
+		total += n
+		if n == 0 || err != nil {
+			break
+		}
+	}
+	return total
 }
 
 // Scan a file called when no accessor is specified. We pass the
@@ -419,8 +446,8 @@ func (self *scanReporter) scanFile(
 // report one row per matching string in the signature, unless no
 // strings match in which case we report a single row for the
 // match. The number_of_hits parameter specified how many hits the
-// caller is interested in so we can breakout early. This returns the
-// total number of hits actually reported.
+// caller is interested in so we can breakout early. It applies to each
+// file separately and counts the hits of all the rules together.
 type scanReporter struct {
 	output_chan    chan vfilter.Row
 	number_of_hits int64
@@ -439,6 +466,15 @@ type scanReporter struct {
 	scope     vfilter.Scope
 	rules     *yara.Rules
 	yara_flag yara.ScanFlags
+
+	// How many hits we already reported for the current file.
+	hits int64
+}
+
+// Returns true when there is no need to scan the current file any
+// further.
+func (self *scanReporter) isDone() bool {
+	return self.hits >= self.number_of_hits || self.ctx.Err() != nil
 }
 
 func (self *scanReporter) getMeta(rule *yara.Rule) *ordereddict.Dict {
@@ -453,6 +489,9 @@ func (self *scanReporter) getMeta(rule *yara.Rule) *ordereddict.Dict {
 	return nil
 }
 
+// Called by yara for each matching rule, in the order the rules are
+// declared. NOTE: Returning true aborts the scan, so the remaining rules
+// are not reported.
 func (self *scanReporter) RuleMatching(
 	scan_context *yara.ScanContext, rule *yara.Rule) (bool, error) {
 	matches := getMatchStrings(scan_context, rule)
@@ -473,16 +512,13 @@ func (self *scanReporter) RuleMatching(
 
 		select {
 		case <-self.ctx.Done():
-			return false, nil
+			return true, nil
 
 		case self.output_chan <- res:
 		}
-		self.number_of_hits--
-		if self.number_of_hits <= 0 {
-			return false, nil
-		}
+		self.hits++
 
-		return true, nil
+		return self.isDone(), nil
 	}
 
 	// If the rule matches multiple strings, emit one string per row.
@@ -524,18 +560,18 @@ func (self *scanReporter) RuleMatching(
 		// Emit the results.
 		select {
 		case <-self.ctx.Done():
-			return false, nil
+			return true, nil
 		case self.output_chan <- res:
 		}
 
-		self.number_of_hits--
-		if self.number_of_hits <= 0 {
-			return false, nil
+		self.hits++
+		if self.isDone() {
+			return true, nil
 		}
 
 	}
 
-	return true, nil
+	return false, nil
 }
 
 func getMatchStrings(scan_context *yara.ScanContext, r *yara.Rule) (
@@ -561,7 +597,7 @@ func (self YaraScanPlugin) Info(
 		Doc:      "Scan files using yara rules.",
 		ArgType:  type_map.AddType(scope, &YaraScanPluginArgs{}),
 		Metadata: vql.VQLMetadata().Permissions(acls.FILESYSTEM_READ).Build(),
-		Version:  2,
+		Version:  3,
 	}
 }
 
@@ -572,7 +608,7 @@ type YaraProcPluginArgs struct {
 	Key           string            `vfilter:"optional,field=key,doc=If set use this key to cache the  yara rules."`
 	Namespace     string            `vfilter:"optional,field=namespace,doc=The Yara namespace to use."`
 	YaraVariables *ordereddict.Dict `vfilter:"optional,field=vars,doc=The Yara variables to use."`
-	NumberOfHits  int64             `vfilter:"optional,field=number,doc=Stop after this many hits (1)."`
+	NumberOfHits  int64             `vfilter:"optional,field=number,doc=Stop after this many hits across all rules (1)."`
 }
 
 type YaraProcPlugin struct{}
@@ -585,7 +621,7 @@ func (self YaraProcPlugin) Info(
 		Doc:      "Scan processes using yara rules.",
 		ArgType:  type_map.AddType(scope, &YaraProcPluginArgs{}),
 		Metadata: vql.VQLMetadata().Permissions(acls.MACHINE_STATE).Build(),
-		Version:  2,
+		Version:  3,
 	}
 }
 
@@ -646,6 +682,10 @@ func (self YaraProcPlugin) Call(
 		if err != nil {
 			functions.DeduplicatedLog(ctx, scope, "ERROR:proc_yara: "+err.Error())
 			return
+		}
+
+		if arg.NumberOfHits <= 0 {
+			arg.NumberOfHits = 1
 		}
 
 		yara_flag := yara.ScanFlags(0)

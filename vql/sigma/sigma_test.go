@@ -5,16 +5,18 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Velocidex/ordereddict"
 	"github.com/stretchr/testify/suite"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/utils"
 	vql_subsystem "www.velocidex.com/golang/velociraptor/vql"
+	"www.velocidex.com/golang/velociraptor/vtesting"
 	"www.velocidex.com/golang/velociraptor/vtesting/assert"
 	"www.velocidex.com/golang/velociraptor/vtesting/goldie"
 	"www.velocidex.com/golang/vfilter"
@@ -943,6 +945,166 @@ detection:
 			},
 			log_regex: "modifier re can not be combined with cased",
 		},
+		{
+			description: "neq modifier matches fields that differ from every value",
+			rule: `
+title: Neq Modifier
+logsource:
+  product: windows
+  service: application
+
+detection:
+  selection:
+    User|neq:
+      - SYSTEM
+      - LOCAL SERVICE
+  condition: selection
+`,
+			fieldmappings: ordereddict.NewDict(),
+			rows: []*ordereddict.Dict{
+				// Equal to the first value.
+				ordereddict.NewDict().Set("User", "SYSTEM").Set("Row", 1),
+				// Differs from both values.
+				ordereddict.NewDict().Set("User", "alice").Set("Row", 2),
+				// Equal to the second value, case insensitively.
+				ordereddict.NewDict().Set("User", "local service").Set("Row", 3),
+				// The field is missing.
+				ordereddict.NewDict().Set("Row", 4),
+			},
+		},
+		{
+			description: "fieldref with neq modifier",
+			rule: `
+title: Fieldref Neq
+logsource:
+  product: windows
+  service: application
+
+detection:
+  selection:
+    Foo|fieldref|neq: Bar
+  condition: selection
+`,
+			fieldmappings: ordereddict.NewDict(),
+			rows: []*ordereddict.Dict{
+				ordereddict.NewDict().Set("Foo", "a").Set("Bar", "a").Set("Row", 1),
+				ordereddict.NewDict().Set("Foo", "a").Set("Bar", "b").Set("Row", 2),
+			},
+		},
+		{
+			description: "exists modifier checks field presence and absence",
+			rule: `
+title: Exists Modifier
+logsource:
+  product: windows
+  service: application
+
+detection:
+  has_cmd:
+    CommandLine|exists: true
+  no_parent:
+    ParentImage|exists: false
+  has_nested:
+    Meta.Tag|exists: true
+  condition: has_cmd and no_parent and has_nested
+`,
+			fieldmappings: ordereddict.NewDict(),
+			rows: []*ordereddict.Dict{
+				// Matches: CommandLine is present (even empty), ParentImage is absent, Meta.Tag is present.
+				ordereddict.NewDict().
+					Set("CommandLine", "").
+					Set("Meta", ordereddict.NewDict().Set("Tag", 0)).
+					Set("Row", 1),
+				// Matches: CommandLine is present, ParentImage is null (absent), Meta.Tag is false (present).
+				ordereddict.NewDict().
+					Set("CommandLine", "whoami").
+					Set("ParentImage", nil).
+					Set("Meta", ordereddict.NewDict().Set("Tag", false)).
+					Set("Row", 2),
+				// Fails: ParentImage exists (even empty string).
+				ordereddict.NewDict().
+					Set("CommandLine", "whoami").
+					Set("ParentImage", "").
+					Set("Meta", ordereddict.NewDict().Set("Tag", "x")).
+					Set("Row", 3),
+				// Fails: CommandLine is missing.
+				ordereddict.NewDict().
+					Set("Meta", ordereddict.NewDict().Set("Tag", "x")).
+					Set("Row", 4),
+				// Fails: Meta.Tag is missing.
+				ordereddict.NewDict().
+					Set("CommandLine", "whoami").
+					Set("Meta", ordereddict.NewDict()).
+					Set("Row", 5),
+			},
+		},
+		{
+			description: "exists modifier with field mapping",
+			rule: `
+title: Exists With Mapping
+logsource:
+  product: windows
+  service: application
+
+detection:
+  selection:
+    ParentImage|exists: false
+    CommandLine|exists: true
+  condition: selection
+`,
+			fieldmappings: ordereddict.NewDict().
+				Set("ParentImage", "x=>x.EventData.ParentImage").
+				Set("CommandLine", "x=>x.EventData.CommandLine"),
+			rows: []*ordereddict.Dict{
+				// Matches: CommandLine present (empty), ParentImage missing.
+				ordereddict.NewDict().Set("EventData", ordereddict.NewDict().
+					Set("CommandLine", "")).Set("Row", 1),
+				// Fails: ParentImage present.
+				ordereddict.NewDict().Set("EventData", ordereddict.NewDict().
+					Set("CommandLine", "cmd.exe").
+					Set("ParentImage", "explorer.exe")).Set("Row", 2),
+				// Fails: CommandLine missing.
+				ordereddict.NewDict().Set("EventData", ordereddict.NewDict()).Set("Row", 3),
+			},
+		},
+		{
+			description: "exists with an unsupported modifier",
+			rule: `
+title: Exists Unsupported
+logsource:
+  product: windows
+  service: application
+
+detection:
+  selection:
+    Foo|exists|contains: true
+  condition: selection
+`,
+			fieldmappings: ordereddict.NewDict(),
+			rows: []*ordereddict.Dict{
+				ordereddict.NewDict().Set("Foo", "a"),
+			},
+			log_regex: "modifier exists can not be combined with other modifiers",
+		},
+		{
+			description: "exists with a non-boolean value",
+			rule: `
+title: Exists Non-Boolean
+logsource:
+  product: windows
+  service: application
+
+detection:
+  selection:
+    Foo|exists: "yes"
+  condition: selection
+`,
+			fieldmappings: ordereddict.NewDict(),
+			rows: []*ordereddict.Dict{
+				ordereddict.NewDict().Set("Foo", "a"),
+			},
+			log_regex: "modifier exists requires a boolean value",
+		},
 	}
 )
 
@@ -954,10 +1116,6 @@ func (self *SigmaTestSuite) TestSigmaModifiers() {
 	result := ordereddict.NewDict()
 
 	ctx := context.Background()
-	scope := vql_subsystem.MakeScope().
-		AppendVars(ordereddict.NewDict().Set("ScopeVar", "I'm a scope var:"))
-
-	defer scope.Close()
 
 	plugin := SigmaPlugin{}
 
@@ -966,8 +1124,10 @@ func (self *SigmaTestSuite) TestSigmaModifiers() {
 			continue
 		}
 
+		scope := vql_subsystem.MakeScope().
+			AppendVars(ordereddict.NewDict().Set("ScopeVar", "I'm a scope var:"))
 		log_collector := &bytes.Buffer{}
-		scope.SetLogger(utils.WriteLogger{Writer: log_collector})
+		scope.SetLogger(utils.NewWriteLogger(log_collector))
 
 		rows := []types.Row{}
 		args := ordereddict.NewDict().
@@ -1010,11 +1170,16 @@ func (self *SigmaTestSuite) TestSigmaModifiers() {
 		result.Set(test_case.description, rows)
 
 		if test_case.log_regex != "" {
-			assert.Regexp(self.T(), test_case.log_regex,
-				log_collector.String())
+			re := regexp.MustCompile(test_case.log_regex)
+			vtesting.WaitUntilWithError(time.Second, self.T(), func() bool {
+				return re.MatchString(log_collector.String())
+			}, func() string {
+				return log_collector.String()
+			})
 		}
+		scope.Close()
 
-		os.Stderr.Write(log_collector.Bytes())
+		//os.Stderr.Write(log_collector.Bytes())
 	}
 
 	goldie.Assert(self.T(), "TestSigma",
@@ -1476,13 +1641,6 @@ func (self *SigmaTestSuite) TestSigmaCorrelations() {
 	result := ordereddict.NewDict()
 
 	ctx := context.Background()
-	scope := vql_subsystem.MakeScope().
-		AppendVars(ordereddict.NewDict().Set("ScopeVar", "I'm a scope var:"))
-
-	scope.SetLogger(utils.WriteLogger{Writer: os.Stderr})
-
-	defer scope.Close()
-
 	plugin := SigmaPlugin{}
 
 	for idx, test_case := range sigmaCorrelationTestCases {
@@ -1492,8 +1650,11 @@ func (self *SigmaTestSuite) TestSigmaCorrelations() {
 			continue
 		}
 
+		scope := vql_subsystem.MakeScope().
+			AppendVars(ordereddict.NewDict().Set("ScopeVar", "I'm a scope var:"))
+
 		log_collector := &bytes.Buffer{}
-		scope.SetLogger(utils.WriteLogger{Writer: log_collector})
+		scope.SetLogger(utils.NewWriteLogger(log_collector))
 
 		rows := []types.Row{}
 		args := ordereddict.NewDict().
@@ -1534,11 +1695,14 @@ func (self *SigmaTestSuite) TestSigmaCorrelations() {
 		result.Set(test_case.description, rows)
 
 		if test_case.log_regex != "" {
-			assert.Regexp(self.T(), test_case.log_regex,
-				log_collector.String())
+			re := regexp.MustCompile(test_case.log_regex)
+			vtesting.WaitUntil(time.Second, self.T(), func() bool {
+				return re.MatchString(log_collector.String())
+			})
 		}
+		defer scope.Close()
 
-		os.Stderr.Write(log_collector.Bytes())
+		//os.Stderr.Write(log_collector.Bytes())
 	}
 
 	goldie.Assert(self.T(), "TestSigmaCorrelation",
