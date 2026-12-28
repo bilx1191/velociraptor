@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/Velocidex/ordereddict"
@@ -28,6 +29,9 @@ func TestSanitize(t *testing.T) {
 		"foo.",
 
 		"../../foo.",
+
+		"foo_.",
+		"bar.db.",
 	} {
 		sanitized := SanitizeString(name)
 		unsanitized := UnsanitizeComponent(sanitized)
@@ -38,6 +42,12 @@ func TestSanitize(t *testing.T) {
 		golden.Set(name, sanitized)
 	}
 	goldie.Assert(t, "TestSanitize", json.MustMarshalIndent(golden))
+}
+
+func TestSanitizeTrucation(t *testing.T) {
+	// A very long string is truncated and the end is dropped
+	out := SanitizeString(strings.Repeat("!", 3000) + "The END")
+	assert.Equal(t, out, strings.Repeat("%21", 1365))
 }
 
 func TestSanitizeForZip(t *testing.T) {
@@ -56,6 +66,8 @@ func TestSanitizeForZip(t *testing.T) {
 
 		// Windows can not represent a name with a trailing .
 		"foo.",
+
+		"foo\uFFFDbar",
 	} {
 		sanitized := SanitizeStringForZip(name)
 		unsanitized := UnsanitizeComponentForZip(sanitized)

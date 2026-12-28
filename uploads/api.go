@@ -28,6 +28,8 @@ type UploadResponse struct {
 
 	// The type of upload this is (Currently "idx" is an index file)
 	Type string `json:"Type,omitempty"`
+
+	Uploader string `json:"Uploader,omitempty"`
 }
 
 func (self *UploadResponse) AsDict() *ordereddict.Dict {
@@ -72,6 +74,10 @@ func (self *UploadResponse) AsDict() *ordereddict.Dict {
 		res.Set("Type", self.Type)
 	}
 
+	if self.Uploader != "" {
+		res.Set("Uploader", self.Uploader)
+	}
+
 	return res
 }
 
@@ -99,6 +105,11 @@ type Range struct {
 	Offset   int64
 	Length   int64
 	IsSparse bool
+
+	// Set for the fragments of a file, where the data continues in the
+	// next range. Other ranges are separate, for example the memory
+	// regions of a process.
+	IsFragment bool `json:"IsFragment,omitempty"`
 }
 
 type RangeReader interface {

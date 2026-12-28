@@ -22,6 +22,7 @@ import (
 	flows_proto "www.velocidex.com/golang/velociraptor/flows/proto"
 	"www.velocidex.com/golang/velociraptor/json"
 	"www.velocidex.com/golang/velociraptor/paths"
+	"www.velocidex.com/golang/velociraptor/paths/artifact_modes"
 	"www.velocidex.com/golang/velociraptor/paths/artifacts"
 	"www.velocidex.com/golang/velociraptor/services"
 	"www.velocidex.com/golang/velociraptor/services/journal"
@@ -277,7 +278,7 @@ sources:
 
 	// Now read the uploaded file.
 	data := test_utils.FileReadAll(self.T(), self.ConfigObj,
-		path_specs.NewUnsafeFilestorePath(
+		path_specs.NewFilestorePath(
 			"clients", "server", "collections", "F.1234", "uploads", "data", "test.txt").
 			SetType(api.PATH_TYPE_FILESTORE_ANY))
 	assert.Equal(self.T(), "Hello world", string(data))
@@ -318,7 +319,7 @@ sources:
 
 	// Now read the uploaded file.
 	data := test_utils.FileReadAll(self.T(), self.ConfigObj,
-		path_specs.NewUnsafeFilestorePath(
+		path_specs.NewFilestorePath(
 			"clients", "server", "collections", "F.1234",
 			"uploads", "data", "test_many.txt").
 			SetType(api.PATH_TYPE_FILESTORE_ANY))
@@ -338,15 +339,27 @@ sources:
 - name: Source1
   precondition: SELECT 1 FROM scope()
   query: |
-    SELECT "Foo", log(message="Oops", level="ERROR") AS Error
+    SELECT "Source1" AS Source, log(message="Oops", level="ERROR") AS Error
     FROM scope()
 
 - name: Source2
   precondition: SELECT 1 FROM scope()
-  query: SELECT "Foo" FROM scope()
+  query: SELECT "Source2" AS Source FROM scope()
 `)
 	details, err := self.ScheduleAndWait("TestMultiSource", "admin", "F.1234", nil)
 	assert.NoError(self.T(), err)
+
+	// The flow is stored once more after the completion message was
+	// sent.
+	launcher, err := services.GetLauncher(self.ConfigObj)
+	assert.NoError(self.T(), err)
+
+	vtesting.WaitUntil(5*time.Second, self.T(), func() bool {
+		details, err = launcher.GetFlowDetails(
+			self.Ctx, self.ConfigObj, services.GetFlowOptions{},
+			constants.VELOCIRAPTOR_SERVER_CLIENT_ID, "F.1234")
+		return err == nil && details.Context.UserNotified
+	})
 
 	// Two rows are collected
 	assert.Equal(self.T(), uint64(2), details.Context.TotalCollectedRows)
@@ -358,6 +371,33 @@ sources:
 
 	// Two QueryStats are provided
 	assert.Equal(self.T(), 2, len(details.Context.QueryStats))
+
+	// The counters can advance even if writes are lost. Check both
+	// result sets and the shared log, regardless of query order.
+	flow := paths.NewFlowPathManager(details.Context.ClientId, details.Context.SessionId)
+	logs := test_utils.FileReadRows(self.T(), self.ConfigObj, flow.Log())
+	assert.Equal(self.T(), details.Context.TotalLogs, uint64(len(logs)))
+
+	var messages []string
+	for _, row := range logs {
+		message, _ := row.GetString("message")
+		messages = append(messages, message)
+	}
+	assert.Contains(self.T(), messages, "Oops")
+
+	for _, source := range []string{"Source1", "Source2"} {
+		name := "TestMultiSource/" + source
+		assert.Contains(self.T(), strings.Join(messages, "\n"), name)
+
+		result := artifacts.NewArtifactPathManagerWithMode(self.ConfigObj,
+			details.Context.ClientId, details.Context.SessionId, name, artifact_modes.MODE_SERVER)
+		rows := test_utils.FileReadRows(self.T(), self.ConfigObj, result.Path())
+		assert.Equal(self.T(), 1, len(rows), name)
+		for _, row := range rows {
+			value, _ := row.GetString("Source")
+			assert.Equal(self.T(), source, value, name)
+		}
+	}
 
 	// Sort those for golden comparison
 	sort.Slice(details.Context.QueryStats, func(i, j int) bool {

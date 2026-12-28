@@ -85,7 +85,14 @@ func SanitizeString(component string) string {
 		if !shouldEscape(c) {
 			result[result_idx] = c
 			result_idx += 1
+
 		} else {
+
+			// component does not fit, this will lead to data loss.
+			if result_idx+3 > len(result) {
+				break
+			}
+
 			result[result_idx] = '%'
 			result[result_idx+1] = hexTable[c>>4]
 			result[result_idx+2] = hexTable[c&15]
@@ -128,7 +135,8 @@ func SanitizeStringForZip(component string) string {
 
 		// This is just some binary data that is not UTF8 - escape it
 		// so it can be preserved
-		if char == utf8.RuneError {
+		_, size := utf8.DecodeRuneInString(component[pos:])
+		if char == utf8.RuneError && size == 1 {
 			if pos < len(component) {
 				c := component[pos]
 				escape(rune(c))
@@ -179,6 +187,14 @@ func unhex(c byte) byte {
 }
 
 func UnsanitizeComponent(component string) string {
+	body := component
+	for strings.HasSuffix(body, "%2E") {
+		body = body[:len(body)-3]
+	}
+	if len(body) < len(component) && strings.HasSuffix(body, "_") {
+		component = body[:len(body)-1] + component[len(body):]
+	}
+
 	result := make([]byte, len(component))
 	var j, i int
 	for {

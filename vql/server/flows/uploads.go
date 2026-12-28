@@ -6,6 +6,7 @@ import (
 	"github.com/Velocidex/ordereddict"
 	"www.velocidex.com/golang/velociraptor/acls"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/file_store"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/file_store/path_specs"
@@ -96,7 +97,7 @@ func (self UploadsPlugins) Call(
 					components[len(components)-1] += upload.Type
 				}
 
-				vfs_path := path_specs.NewUnsafeFilestorePath(components...).
+				vfs_path := path_specs.NewFilestorePath(components...).
 					SetType(api.PATH_TYPE_FILESTORE_ANY)
 
 				select {
@@ -116,6 +117,7 @@ func (self UploadsPlugins) Call(
 						Size:       upload.Size,
 						StoredSize: upload.Size,
 						Components: components,
+						Uploader:   constants.FileStoreUploaderName,
 					}):
 				}
 			}
@@ -218,13 +220,13 @@ func readFlowUploads(
 		}
 
 		if len(components) > 0 {
-			pathspec = path_specs.NewUnsafeFilestorePath(components...).
+			pathspec = path_specs.NewFilestorePath(components...).
 				SetType(api.PATH_TYPE_FILESTORE_ANY)
 
 			row.Set("client_path", vfs_path)
 		} else {
 			// Each row is the full filestore path of the upload.
-			pathspec = path_specs.NewUnsafeFilestorePath(
+			pathspec = path_specs.NewFilestorePath(
 				utils.SplitComponents(vfs_path)...).
 				SetType(api.PATH_TYPE_FILESTORE_ANY)
 
@@ -240,6 +242,7 @@ func readFlowUploads(
 			StoredSize: uint64(stored_size),
 			Components: components,
 			Accessor:   accessor,
+			Uploader:   constants.FileStoreUploaderName,
 		})
 
 		select {

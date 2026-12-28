@@ -10,8 +10,10 @@ import (
 
 	api_proto "www.velocidex.com/golang/velociraptor/api/proto"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/file_store/path_specs"
+	"www.velocidex.com/golang/velociraptor/logging"
 	"www.velocidex.com/golang/velociraptor/utils"
 )
 
@@ -34,9 +36,6 @@ func AsFilestoreDirectory(
 		data_store_root = config_obj.Datastore.FilestoreDirectory
 	}
 
-	if path.IsSafe() {
-		return asSafeDirWithRoot(path.AsDatastorePath(), data_store_root)
-	}
 	return asUnsafeDirWithRoot(db, config_obj,
 		path.AsDatastorePath(), data_store_root)
 }
@@ -48,9 +47,6 @@ func AsDatastoreDirectory(
 		location = config_obj.Datastore.Location
 	}
 
-	if path.IsSafe() {
-		return asSafeDirWithRoot(path, location)
-	}
 	return asUnsafeDirWithRoot(db, config_obj, path, location)
 }
 
@@ -87,36 +83,6 @@ func AsDatastoreFilename(
 		api.GetExtensionForDatastore(path)
 }
 
-// If the path spec is already safe we can shortcut it and not
-// sanitize. Safe paths are assumed to be generated from within the
-// application and therefore can not overflow path lengths - so we
-// don't need to compress them.
-func asSafeDirWithRoot(
-	path api.DSPathSpec, root string) string {
-	// No need to sanitize here because the DSPathSpec is already
-	// safe.
-	sep := string(filepath.Separator)
-
-	// This relies on the filepath starting with a drive letter
-	// and having \ as path separators, and having a trailing
-	// \. Main's config.ValidateDatastoreConfig() ensures this is
-	// the case.
-	if runtime.GOOS == "windows" {
-		// Remove empty components which are broken on windows due to
-		// the long filename hack.
-		components := make([]string, 0, len(path.Components()))
-		for _, c := range path.Components() {
-			if c != "" {
-				components = append(components, c)
-			}
-		}
-		return WINDOWS_LFN_PREFIX + root + sep +
-			strings.Join(components, sep)
-	}
-
-	return root + sep + strings.Join(path.Components(), sep)
-}
-
 // This function is only really called when listing a directory - we
 // find the hash compressed member and need to reconstruct its full
 // name.
@@ -148,18 +114,27 @@ func CompressComponent(
 	db DataStore,
 	config_obj *config_proto.Config,
 	component string) string {
-	sanitized_component := utils.SanitizeString(component)
-	if len(sanitized_component) < 250 {
-		return sanitized_component
+	if len(component) <= constants.MAX_FILENAME {
+		sanitized_component := utils.SanitizeString(component)
+		if len(sanitized_component) < constants.MAX_FILENAME {
+			return sanitized_component
+		}
 	}
 
-	return compressComponent(db, config_obj, component)
+	// The compressed component may be too large to fit in a single
+	// long file name `lfn_hashes` datastore object. In this case we just lose it.
+	res, err := compressComponent(db, config_obj, component)
+	if err != nil {
+		logger := logging.GetLogger(config_obj, &logging.FrontendComponent)
+		logger.Error("While compressing component: %v\n", err)
+	}
+	return res
 }
 
 func compressComponent(
 	db DataStore,
 	config_obj *config_proto.Config,
-	component string) string {
+	component string) (string, error) {
 
 	// Hash compress the original component
 	hash := sha1.Sum([]byte(component))
@@ -168,9 +143,9 @@ func compressComponent(
 	ds_pathspec := &api_proto.DSPathSpec{
 		Components: []string{component},
 	}
-	_ = db.SetSubject(config_obj,
+	err := db.SetSubject(config_obj,
 		LFNCompressedHashPath(component_hash), ds_pathspec)
-	return component_hash
+	return component_hash, err
 }
 
 // Long file names are compressed into hashes and stored in the

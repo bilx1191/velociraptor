@@ -26,7 +26,7 @@ func (self *FileStoreUploader) maybeCollectSparseFile(ctx context.Context,
 		return nil, errors.New("Not supported")
 	}
 
-	output_path := self.root_path.AddUnsafeChild(store_as_name.Components...)
+	output_path := self.root_path.AddChild(store_as_name.Components...)
 	writer, err := self.file_store.WriteFile(output_path)
 	if err != nil {
 		return nil, err
@@ -70,7 +70,8 @@ func (self *FileStoreUploader) maybeCollectSparseFile(ctx context.Context,
 			range_reader, rng.Length)
 		if err != nil && err != io.EOF {
 			return &uploads.UploadResponse{
-				Error: err.Error(),
+				Error:    err.Error(),
+				Uploader: self.name,
 			}, err
 		}
 		count += n
@@ -89,7 +90,8 @@ func (self *FileStoreUploader) maybeCollectSparseFile(ctx context.Context,
 		serialized, err := utils.DictsToJson(index.Get(), nil)
 		if err != nil {
 			return &uploads.UploadResponse{
-				Error: err.Error(),
+				Error:    err.Error(),
+				Uploader: self.name,
 			}, err
 		}
 		_, err = writer.Write(serialized)
@@ -100,7 +102,7 @@ func (self *FileStoreUploader) maybeCollectSparseFile(ctx context.Context,
 	}
 
 	// Return paths relative to the storage root.
-	relative_path := path_specs.NewUnsafeFilestorePath(store_as_name.Components...).
+	relative_path := path_specs.NewFilestorePath(store_as_name.Components...).
 		SetType(api.PATH_TYPE_FILESTORE_ANY)
 
 	return &uploads.UploadResponse{
@@ -110,5 +112,6 @@ func (self *FileStoreUploader) maybeCollectSparseFile(ctx context.Context,
 		StoredSize: uint64(count),
 		Sha256:     hex.EncodeToString(sha_sum.Sum(nil)),
 		Md5:        hex.EncodeToString(md5_sum.Sum(nil)),
+		Uploader:   self.name,
 	}, nil
 }

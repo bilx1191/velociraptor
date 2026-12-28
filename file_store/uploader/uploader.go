@@ -13,6 +13,7 @@ import (
 
 	"www.velocidex.com/golang/velociraptor/accessors"
 	config_proto "www.velocidex.com/golang/velociraptor/config/proto"
+	"www.velocidex.com/golang/velociraptor/constants"
 	"www.velocidex.com/golang/velociraptor/file_store/api"
 	"www.velocidex.com/golang/velociraptor/file_store/path_specs"
 	"www.velocidex.com/golang/velociraptor/uploads"
@@ -24,6 +25,7 @@ import (
 type FileStoreUploader struct {
 	file_store api.FileStore
 	root_path  api.FSPathSpec
+	name       string
 }
 
 func (self *FileStoreUploader) Upload(
@@ -55,8 +57,8 @@ func (self *FileStoreUploader) Upload(
 		return res, nil
 	}
 
-	output_path := self.root_path.AddUnsafeChild(accessor).
-		AddUnsafeChild(store_as_name.Components...)
+	output_path := self.root_path.AddChild(accessor).
+		AddChild(store_as_name.Components...)
 	out_fd, err := self.file_store.WriteFileWithCompletion(
 		output_path, utils.SyncCompleter)
 
@@ -110,7 +112,7 @@ loop:
 	}
 
 	// Return paths relative to the storage root.
-	relative_path := path_specs.NewUnsafeFilestorePath(store_as_name.Components...).
+	relative_path := path_specs.NewFilestorePath(store_as_name.Components...).
 		SetType(api.PATH_TYPE_FILESTORE_ANY)
 
 	scope.Log("Uploaded %v (%v bytes)", relative_path.AsClientPath(), offset)
@@ -122,6 +124,7 @@ loop:
 		Md5:        hex.EncodeToString(md5_sum.Sum(nil)),
 		// Full components to the file in Components
 		Components: output_path.Components(),
+		Uploader:   self.name,
 	}, nil
 }
 
@@ -129,5 +132,9 @@ func NewFileStoreUploader(
 	config_obj *config_proto.Config,
 	fs api.FileStore,
 	root_path api.FSPathSpec) *FileStoreUploader {
-	return &FileStoreUploader{fs, root_path}
+	return &FileStoreUploader{
+		file_store: fs,
+		root_path:  root_path,
+		name:       constants.FileStoreUploaderName,
+	}
 }
