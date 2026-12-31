@@ -8856,10 +8856,36 @@
   - linux_arm64_cgo
   - windows_386_cgo
   - windows_amd64_cgo
+- name: parse_idb_key
+  description: Decode a Chromium IndexedDB (idb_cmp1) LevelDB key and optional record
+    value payload.
+  type: Function
+  version: 1
+  args:
+  - name: key
+    type: string
+    description: Raw Chromium IndexedDB (idb_cmp1) LevelDB key bytes.
+    required: true
+  - name: value
+    type: string
+    description: Optional raw IndexedDB record value bytes to decode.
+  category: parsers
+  metadata:
+    File: vql/parsers/leveldb_idb.go
+    Fn: www.velocidex.com/golang/velociraptor/vql/parsers.ParseIDBKeyFunction.Info
+    Line: "32"
+  platforms:
+  - darwin_amd64_cgo
+  - darwin_arm64_cgo
+  - linux_amd64_cgo
+  - linux_amd64_cgo_sumo
+  - linux_arm64_cgo
+  - windows_386_cgo
+  - windows_amd64_cgo
 - name: parse_journald
   description: Parse a journald file.
   type: Plugin
-  version: 2
+  version: 3
   args:
   - name: filename
     type: accessors.OSPath
@@ -8878,11 +8904,17 @@
   - name: end_time
     type: time.Time
     description: Only parse events older than this time (default all times).
+  - name: matches
+    type: string
+    description: 'Only parse events matching these FIELD=value pairs, like journalctl:
+      matches on the same field are ORed, on different fields ANDed. Uses the journal
+      index.'
+    repeated: true
   category: parsers
   metadata:
     File: vql/parsers/journald/journald.go
     Fn: www.velocidex.com/golang/velociraptor/vql/parsers/journald.JournalPlugin.Info
-    Line: "33"
+    Line: "34"
     permissions: FILESYSTEM_READ
   platforms:
   - darwin_amd64_cgo
@@ -11581,7 +11613,8 @@
   metadata:
     File: vql/remapping/remapping.go
     Fn: www.velocidex.com/golang/velociraptor/vql/remapping.RemappingFunc.Info
-    Line: "115"
+    Line: "122"
+    permissions: EXECVE,NETWORK,MACHINE_STATE
   platforms:
   - darwin_amd64_cgo
   - darwin_arm64_cgo
@@ -14143,7 +14176,7 @@
   metadata:
     File: vql/tools/unzip.go
     Fn: www.velocidex.com/golang/velociraptor/vql/tools.UnzipPlugin.Info
-    Line: "299"
+    Line: "305"
     permissions: FILESYSTEM_WRITE,FILESYSTEM_READ
   platforms:
   - darwin_amd64_cgo
@@ -14384,7 +14417,6 @@
                  length=10) AS Header
     FROM source(artifact="Generic.Detection.Yara.Glob")
     ```
-
   type: Function
   version: 1
   args:
@@ -15717,7 +15749,7 @@
   metadata:
     File: vql/parsers/journald/journald.go
     Fn: www.velocidex.com/golang/velociraptor/vql/parsers/journald.WatchJournaldPlugin.Info
-    Line: "163"
+    Line: "196"
     event: "true"
     permissions: FILESYSTEM_READ
   platforms:
@@ -16643,3 +16675,4 @@
   - linux_arm64_cgo
   - windows_386_cgo
   - windows_amd64_cgo
+
